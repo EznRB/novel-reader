@@ -1,12 +1,21 @@
 /**
- * AudioPlayer — Sistema de narração automático
+ * AudioPlayer v2 — Block-based narration system
  *
- * - Sem seleção manual de voz: tudo é automático
- * - Voz do narrador fixa (pt-BR-AntonioNeural)
- * - Retry automático (até 2x) em falhas de TTS
- * - Auto-skip para próxima frase em caso de falha persistente
- * - AbortController com timeout de 45s por requisição
- * - Pré-carrega a próxima frase durante a reprodução atual
+ * Root-cause fix for interruptions during long narration:
+ *
+ * OLD architecture: 1 HTTP request per sentence → 200+ TTS WebSocket connections
+ *   per chapter → msedge-tts drops connections under load → stalls/failures.
+ *
+ * NEW architecture:
+ *   - Sentences grouped into Blocks (consecutive same-voice, ≤ BLOCK_MAX_CHARS)
+ *   - 1 TTS request per block → 5–8× fewer API calls
+ *   - In-memory LRU cache (hash of text+voice+style+rate → BlobURL)
+ *   - 3-block prefetch window: next 2 blocks generated in background
+ *   - Sentence index estimated via timeupdate + char-ratio (no extra requests)
+ *   - All HTML audio events handled: error, ended, stalled, waiting, suspend, abort
+ *   - All events routed through debugLog (visible in DebugPanel)
+ *   - Memory-safe: blob URLs revoked when evicted from LRU cache
+ *   - Queue prevents concurrent fetches for the same block
  */
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
@@ -15,9 +24,18 @@ import {
 } from "lucide-react";
 import { Slider } from "@/components/ui/slider";
 import { Button } from "@/components/ui/button";
+import { debugLog } from "@/lib/debug-log";
 
-/* ── Tipos ── */
+/* ─────────────────────────────────────────────── Types ── */
 export type PlayerStatus = "idle" | "loading" | "playing" | "paused" | "error";
+export type AudioProvider = "edge" | "nvidia";
+
+class AudioHttpError extends Error {
+  constructor(message: string, readonly retryable: boolean) {
+    super(message);
+    this.name = "AudioHttpError";
+  }
+}
 
 type VoiceStyle =
   | "narration" | "dialogue" | "cheerful" | "sad"
@@ -43,27 +61,166 @@ const STYLE_COLORS: Record<VoiceStyle, string> = {
   whisper:   "text-violet-400",
 };
 
-/* ── Detecção de estilo para modo cinemático (pt-BR + EN) ── */
+/* ─────────────────────────── Block data structure ── */
+interface AudioBlock {
+  /** Cache key — hash of text+voice+style+rate */
+  id: string;
+  /** Index of first sentence in the full chapter sentence array */
+  startSentenceIdx: number;
+  sentences: string[];
+  voice: string;
+  style: VoiceStyle;
+  /** Text sent to TTS (sentences joined with space) */
+  text: string;
+  /**
+   * Cumulative character offsets per sentence within `text`.
+   * Used to map audio currentTime → sentence index.
+   */
+  charOffsets: number[];
+  totalChars: number;
+}
+
+/* ─────────────────────────── Constants ── */
+const NARRATOR_VOICE    = "pt-BR-AntonioNeural";
+/** Max chars per block — well below TTS 5000-char limit. */
+const BLOCK_MAX_CHARS   = 700;
+/** LRU cache ceiling */
+const CACHE_MAX         = 40;
+/** How many blocks ahead to prefetch */
+const PREFETCH_AHEAD    = 2;
+const FETCH_TIMEOUT_MS  = 40_000;
+const MAX_RETRIES       = 3;
+/** Delay before skipping a failed block */
+const SKIP_DELAY_MS     = 800;
+
+/* ─────────────────────────────────── Helpers ── */
+
+function hashStr(s: string): string {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) + h) ^ s.charCodeAt(i);
+    h = h >>> 0;
+  }
+  return h.toString(36);
+}
+
+function makeBlockId(
+  text: string,
+  voice: string,
+  style: string,
+  rate: number,
+  provider: AudioProvider,
+): string {
+  return hashStr(`${provider}|${text}|${voice}|${style}|${rate}`);
+}
+
 function detectStyle(text: string): VoiceStyle {
   const s = text.trim();
-
   if (/[""\u201C\u201D\u2018\u2019'']/.test(s)) return "dialogue";
   if (s.endsWith("?") && s.length < 100) return "dialogue";
-
   if (s.endsWith("!")) {
     const angry = /\b(nunca|morra|mata|destrua|idiota|covarde|traidor|maldito|basta|como ousa|impossível|never|die|kill|destroy|fool|coward|traitor|damn|enough|how dare)\b/i;
     return angry.test(s) ? "angry" : "excited";
   }
-
   if (/\b(morreu|morte|morto|perdi|perdeu|lágrima|chorou|dor|saudade|sozinho|sofrimento|tristeza|desespero|angústia|died?|death|lost|grief|tear|wept?|sorrow|pain|alone|despair)\b/i.test(s)) return "sad";
   if (/\b(terror|medo|tremeu|monstro|demônio|ameaça|perigo|sombra|trevas|arrepio|fear|afraid|trembl|monster|demon|danger|shadow|chill)\b/i.test(s)) return "angry";
   if (/\b(atacou|lutou|batalha|combate|explosão|sangue|ferido|vitória|attack|fight|battle|explo|blood|wound|combat)\b/i.test(s)) return "excited";
   if (/\b(sussurrou|segredo|discretamente|sigiloso|whisper|murmur|quietly|secret)\b/i.test(s)) return "whisper";
-
   return "narration";
 }
 
-/* ── Animação de onda ── */
+function dominantStyle(sentences: string[], immersive: boolean): VoiceStyle {
+  if (!immersive) return "narration";
+  const counts: Partial<Record<VoiceStyle, number>> = {};
+  for (const s of sentences) {
+    const st = detectStyle(s);
+    counts[st] = (counts[st] ?? 0) + 1;
+  }
+  if ((counts.dialogue ?? 0) > 0 && sentences.length <= 3) return "dialogue";
+  let best: VoiceStyle = "narration";
+  let bestN = 0;
+  for (const [style, n] of Object.entries(counts) as [VoiceStyle, number][]) {
+    if (n > bestN) { best = style; bestN = n; }
+  }
+  return best;
+}
+
+function buildBlocks(
+  sentences: string[],
+  voices: string[],
+  immersive: boolean,
+  rate: number,
+  provider: AudioProvider,
+): AudioBlock[] {
+  if (!sentences.length) return [];
+  const blocks: AudioBlock[] = [];
+  let i = 0;
+
+  while (i < sentences.length) {
+    const blockVoice = voices[i] ?? NARRATOR_VOICE;
+    const blockSentences: string[] = [];
+    let totalChars = 0;
+
+    while (i < sentences.length) {
+      const sv  = voices[i] ?? NARRATOR_VOICE;
+      const txt = sentences[i].trim();
+      if (!txt) { i++; continue; }
+      const addLen = txt.length + (blockSentences.length > 0 ? 1 : 0);
+
+      if (blockSentences.length > 0 && (sv !== blockVoice || totalChars + addLen > BLOCK_MAX_CHARS)) {
+        break;
+      }
+
+      blockSentences.push(txt);
+      totalChars += addLen;
+      i++;
+    }
+
+    if (!blockSentences.length) { i++; continue; }
+
+    const text  = blockSentences.join(" ");
+    const style = dominantStyle(blockSentences, immersive);
+    const id = makeBlockId(
+      text,
+      blockVoice,
+      style,
+      provider === "edge" ? rate : 0,
+      provider,
+    );
+
+    const charOffsets: number[] = [];
+    let offset = 0;
+    for (let k = 0; k < blockSentences.length; k++) {
+      charOffsets.push(offset);
+      offset += blockSentences[k].length + (k < blockSentences.length - 1 ? 1 : 0);
+    }
+
+    blocks.push({
+      id,
+      startSentenceIdx: i - blockSentences.length,
+      sentences: blockSentences,
+      voice: blockVoice,
+      style,
+      text,
+      charOffsets,
+      totalChars: text.length,
+    });
+  }
+
+  return blocks;
+}
+
+function estimateSentenceInBlock(block: AudioBlock, progress: number): number {
+  const charPos = Math.min(progress * block.totalChars, block.totalChars - 1);
+  let best = 0;
+  for (let i = 0; i < block.charOffsets.length; i++) {
+    if (block.charOffsets[i] <= charPos) best = i;
+    else break;
+  }
+  return best;
+}
+
+/* ─────────────────────────────────── Waveform ── */
 function WaveformViz() {
   return (
     <div className="flex items-end gap-0.5 h-5" aria-hidden>
@@ -74,32 +231,28 @@ function WaveformViz() {
   );
 }
 
-/* ── Props ── */
+/* ─────────────────────────────────────── Props ── */
 export interface AudioPlayerProps {
   sentences: string[];
   currentIdx: number;
   onSentenceChange: (idx: number) => void;
   voice?: string;
-  /** Voz por índice de frase — sobrescreve `voice` quando fornecida */
   voices?: string[];
+  provider?: AudioProvider;
   disabled?: boolean;
   immersive?: boolean;
   onPlayingChange?: (playing: boolean) => void;
   onChapterComplete?: () => void;
 }
 
-const NARRATOR_VOICE = "pt-BR-AntonioNeural";
-const FETCH_TIMEOUT_MS = 45_000;
-const MAX_RETRIES = 2;
-const SKIP_DELAY_MS = 600; // pausa breve antes de pular frase com falha
-
-/* ── Componente ── */
+/* ─────────────────────────────────── Component ── */
 export function AudioPlayer({
   sentences,
   currentIdx,
   onSentenceChange,
   voice = NARRATOR_VOICE,
   voices,
+  provider = "edge",
   disabled,
   immersive = false,
   onPlayingChange,
@@ -107,349 +260,625 @@ export function AudioPlayer({
 }: AudioPlayerProps) {
   const [status, setStatus]             = useState<PlayerStatus>("idle");
   const [currentStyle, setCurrentStyle] = useState<VoiceStyle>("narration");
+  const [errorMessage, setErrorMessage] = useState("");
   const [rate, setRate]                 = useState(0);
 
-  /* ── Refs estáveis ── */
-  const sentencesRef         = useRef(sentences);
-  const voiceRef             = useRef(voice);
-  const voicesRef            = useRef(voices);
+  /* ── Stable prop refs ── */
   const rateRef              = useRef(rate);
   const immersiveRef         = useRef(immersive);
   const onSentenceChangeRef  = useRef(onSentenceChange);
   const onChapterCompleteRef = useRef(onChapterComplete);
-  sentencesRef.current         = sentences;
-  voiceRef.current             = voice;
-  voicesRef.current            = voices;
   rateRef.current              = rate;
   immersiveRef.current         = immersive;
   onSentenceChangeRef.current  = onSentenceChange;
   onChapterCompleteRef.current = onChapterComplete;
 
-  /** Retorna a voz para o índice de frase — usa vozes por frase se disponível */
-  const getVoiceForIdx = useCallback((idx: number): string => {
-    return voicesRef.current?.[idx] ?? voiceRef.current;
+  /* ── Compute blocks ── */
+  const resolvedVoices = useMemo<string[]>(
+    () => sentences.map((_, i) => voices?.[i] ?? voice),
+    [sentences, voices, voice],
+  );
+
+  const blocks = useMemo(
+    () => buildBlocks(sentences, resolvedVoices, immersive, rate, provider),
+    [sentences, resolvedVoices, immersive, rate, provider],
+  );
+  const blocksRef = useRef(blocks);
+  blocksRef.current = blocks;
+
+  /* ── Playback refs ── */
+  const audioRef              = useRef<HTMLAudioElement | null>(null);
+  const shouldPlayRef         = useRef(false);
+  const playingBlockIdxRef    = useRef(-1);
+  const currentSentenceRef    = useRef(currentIdx);
+  currentSentenceRef.current  = currentIdx;
+
+  /* ── Cache: hash → BlobURL (LRU) ── */
+  const cacheRef      = useRef<Map<string, string>>(new Map());
+  const cacheOrderRef = useRef<string[]>([]);
+
+  const cacheSet = useCallback((id: string, url: string) => {
+    if (cacheRef.current.has(id)) {
+      cacheOrderRef.current = cacheOrderRef.current.filter((k) => k !== id);
+      cacheOrderRef.current.push(id);
+      return;
+    }
+    if (cacheRef.current.size >= CACHE_MAX) {
+      const oldest = cacheOrderRef.current.shift();
+      if (oldest) {
+        const oldUrl = cacheRef.current.get(oldest);
+        if (oldUrl) {
+          URL.revokeObjectURL(oldUrl);
+          debugLog.debug("Cache", `Evicted block ${oldest.slice(0, 8)} from LRU cache`);
+        }
+        cacheRef.current.delete(oldest);
+      }
+    }
+    cacheRef.current.set(id, url);
+    cacheOrderRef.current.push(id);
+    debugLog.debug("Cache", `Stored block ${id.slice(0, 8)} — cache size: ${cacheRef.current.size}`);
   }, []);
 
-  /* ── Refs de reprodução ── */
-  const audioRef          = useRef<HTMLAudioElement | null>(null);
-  const shouldPlayRef     = useRef(false);
-  const playingIdxRef     = useRef(-1);
-  const currentUrlRef     = useRef<string | null>(null);
-  const prefetchUrlRef    = useRef<string | null>(null);
-  const prefetchIdxRef    = useRef(-1);
-  const prefetchVoiceRef  = useRef(NARRATOR_VOICE);
-  const prefetchStyleRef  = useRef("narration");
-  const prefetchAbortRef  = useRef<AbortController | null>(null);
+  /* ── Inflight requests ── */
+  const inflightRef       = useRef<Map<string, Promise<string>>>(new Map());
+  const fetchAbortRef     = useRef<AbortController | null>(null);
+  const prefetchAbortsRef = useRef<Map<number, AbortController>>(new Map());
 
-  const playSentenceRef = useRef<(idx: number) => void>(() => {});
+  /* ── Notify parent ── */
+  useEffect(() => { onPlayingChange?.(status === "playing"); }, [status, onPlayingChange]);
 
-  const revokeUrl = (url: string | null) => { if (url) URL.revokeObjectURL(url); };
+  /* ─────────────────────────────── Fetch one block ── */
+  const fetchBlock = useCallback(async (
+    block: AudioBlock,
+    signal: AbortSignal,
+  ): Promise<string> => {
+    const base = (import.meta.env.BASE_URL ?? "").replace(/\/$/, "");
 
-  useEffect(() => {
-    onPlayingChange?.(status === "playing");
-  }, [status, onPlayingChange]);
+    const cached = cacheRef.current.get(block.id);
+    if (cached) {
+      debugLog.debug("Cache", `Cache HIT block ${block.id.slice(0, 8)} (${block.sentences.length} sentences, ${block.text.length}ch)`);
+      return cached;
+    }
 
-  /* ── Cria HTMLAudioElement apenas uma vez ── */
+    const existing = inflightRef.current.get(block.id);
+    if (existing) {
+      debugLog.debug("Queue", `Coalescing request for block ${block.id.slice(0, 8)}`);
+      return existing;
+    }
+
+    const t0 = Date.now();
+    const promise = (async (): Promise<string> => {
+      let lastErr: unknown;
+
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+
+        if (attempt > 0) {
+          const delay = 500 * Math.pow(2, attempt - 1);
+          debugLog.warn("TTS", `Retry attempt ${attempt + 1} for block ${block.id.slice(0, 8)} — waiting ${delay}ms`);
+          await new Promise((r) => setTimeout(r, delay));
+          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+          controller.abort();
+          debugLog.warn("TTS", `Request timeout (${FETCH_TIMEOUT_MS}ms) block ${block.id.slice(0, 8)}`);
+        }, FETCH_TIMEOUT_MS);
+        // Guard: only add abort listener if signal isn't already aborted
+        // (adding to an already-aborted signal fires synchronously with
+        //  "signal is aborted without reason", causing an unhandled rejection)
+        if (!signal.aborted) {
+          signal.addEventListener("abort", () => controller.abort(), { once: true });
+        } else {
+          clearTimeout(timer);
+          controller.abort();
+          throw new DOMException("Aborted", "AbortError");
+        }
+
+        try {
+          debugLog.debug("TTS", `Fetching block ${block.id.slice(0, 8)} attempt ${attempt + 1}`, {
+            chars: block.text.length,
+            sentences: block.sentences.length,
+            voice: block.voice,
+            style: block.style,
+            rate: rateRef.current,
+          });
+
+          const endpoint = provider === "nvidia"
+            ? "/api/tts/nvidia-synthesize"
+            : "/api/tts/synthesize";
+          const body = provider === "nvidia"
+            ? { text: block.text, voice: block.voice, language: "pt-BR" }
+            : {
+                text: block.text,
+                voice: block.voice,
+                rate: rateRef.current,
+                style: block.style,
+              };
+          const res = await fetch(`${base}${endpoint}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          });
+
+          if (!res.ok) {
+            const details = await res.clone().json().catch(() => null) as
+              | { error?: unknown; retryable?: unknown }
+              | null;
+            const msg = typeof details?.error === "string"
+              ? details.error
+              : `HTTP ${res.status} ${res.statusText}`;
+            const retryable = typeof details?.retryable === "boolean"
+              ? details.retryable
+              : ![400, 401, 403, 429].includes(res.status);
+            const requestError = new AudioHttpError(msg, retryable);
+            debugLog.warn("TTS", `Bad response block ${block.id.slice(0, 8)}: ${msg}`);
+            if (retryable && attempt < MAX_RETRIES) { lastErr = requestError; continue; }
+            throw requestError;
+          }
+
+          const blob = await res.blob();
+
+          if (blob.size < 512) {
+            const msg = `Audio blob too small: ${blob.size}B — possibly truncated`;
+            debugLog.warn("TTS", msg, { blockId: block.id.slice(0, 8), attempt: attempt + 1 });
+            if (attempt < MAX_RETRIES) { lastErr = new Error(msg); continue; }
+            throw new Error(msg);
+          }
+
+          const url = URL.createObjectURL(blob);
+          cacheSet(block.id, url);
+
+          debugLog.info("TTS", `✓ Block ${block.id.slice(0, 8)} ready`, {
+            sentences: block.sentences.length,
+            sizeKB: Math.round(blob.size / 1024),
+            ms: Date.now() - t0,
+            voice: block.voice,
+            style: block.style,
+          });
+
+          return url;
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err;
+          if (err instanceof AudioHttpError && !err.retryable) throw err;
+          lastErr = err;
+          debugLog.warn("TTS", `Error attempt ${attempt + 1} block ${block.id.slice(0, 8)}: ${(err as Error).message}`);
+          if (attempt >= MAX_RETRIES) throw err;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      throw lastErr ?? new Error("All retries exhausted");
+    })();
+
+    inflightRef.current.set(block.id, promise);
+    promise.finally(() => inflightRef.current.delete(block.id));
+    return promise;
+  }, [cacheSet, provider]);
+
+  /* ─────────────────────────────── Prefetch ahead ── */
+  const prefetchAhead = useCallback((fromBlockIdx: number) => {
+    const bks = blocksRef.current;
+    for (let i = 1; i <= PREFETCH_AHEAD; i++) {
+      const idx = fromBlockIdx + i;
+      if (idx >= bks.length) break;
+      const block = bks[idx];
+      if (!block || cacheRef.current.has(block.id) || inflightRef.current.has(block.id)) continue;
+
+      prefetchAbortsRef.current.get(idx)?.abort();
+      const abort = new AbortController();
+      prefetchAbortsRef.current.set(idx, abort);
+
+      debugLog.debug("Queue", `Prefetching block ${idx}/${bks.length - 1} (${block.sentences.length} sentences)`);
+      fetchBlock(block, abort.signal).catch((err) => {
+        if ((err as Error).name !== "AbortError") {
+          debugLog.warn("Queue", `Prefetch failed block ${idx}: ${(err as Error).message}`);
+        }
+      });
+    }
+  }, [fetchBlock]);
+
+  /* ─────────────────────────── Play a specific block ── */
+  const playBlockRef = useRef<(blockIdx: number) => Promise<void>>(async () => {});
+
+  const playBlock = useCallback(async (blockIdx: number) => {
+    const bks = blocksRef.current;
+
+    if (blockIdx < 0 || blockIdx >= bks.length) {
+      debugLog.info("AudioPlayer", `Chapter narration complete — total blocks: ${bks.length}`);
+      shouldPlayRef.current = false;
+      playingBlockIdxRef.current = -1;
+      setStatus("idle");
+      setCurrentStyle("narration");
+      onChapterCompleteRef.current?.();
+      return;
+    }
+
+    const block = bks[blockIdx];
+    if (!block) {
+      debugLog.error("AudioPlayer", `Block ${blockIdx} is undefined (total blocks: ${bks.length})`);
+      shouldPlayRef.current = false;
+      setStatus("idle");
+      return;
+    }
+
+    playingBlockIdxRef.current = blockIdx;
+    setStatus("loading");
+    setErrorMessage("");
+    setCurrentStyle(block.style);
+    onSentenceChangeRef.current(block.startSentenceIdx);
+
+    debugLog.info("AudioPlayer", `▶ Playing block ${blockIdx}/${bks.length - 1}`, {
+      sentenceRange: `${block.startSentenceIdx}–${block.startSentenceIdx + block.sentences.length - 1}`,
+      sentences: block.sentences.length,
+      chars: block.text.length,
+      voice: block.voice,
+      style: block.style,
+      shouldPlay: shouldPlayRef.current,
+    });
+
+    try {
+      fetchAbortRef.current?.abort();
+      const abort = new AbortController();
+      fetchAbortRef.current = abort;
+
+      const url = await fetchBlock(block, abort.signal);
+
+      if (!shouldPlayRef.current) {
+        debugLog.debug("AudioPlayer", `shouldPlay=false after fetch for block ${blockIdx} — aborting playback`);
+        setStatus("idle");
+        return;
+      }
+
+      const audio = audioRef.current!;
+
+      debugLog.debug("AudioElement", `Setting src for block ${blockIdx} — readyState=${audio.readyState} paused=${audio.paused}`);
+
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      audio.src = url;
+      audio.load();
+      audio.playbackRate = provider === "nvidia"
+        ? Math.max(0.5, Math.min(1.5, 1 + rateRef.current / 100))
+        : 1;
+
+      // Wait for enough data to start
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const settle = (fn: () => void) => { if (!settled) { settled = true; cleanup(); fn(); } };
+
+        const cleanup = () => {
+          audio.removeEventListener("canplaythrough", onReady);
+          audio.removeEventListener("canplay",        onCanPlay);
+          audio.removeEventListener("error",          onErr);
+          clearTimeout(fallbackTimer);
+          clearTimeout(hardTimer);
+        };
+
+        const onReady    = () => { debugLog.debug("AudioElement", `canplaythrough fired block ${blockIdx}`); settle(resolve); };
+        const onCanPlay  = () => { debugLog.debug("AudioElement", `canplay fired block ${blockIdx}`); };
+        const onErr      = () => {
+          const err = audio.error;
+          debugLog.error("AudioElement", `Load error block ${blockIdx}`, {
+            code: err?.code,
+            message: err?.message,
+          });
+          settle(() => reject(new Error(`Audio load error: ${err?.message ?? "unknown"}`)));
+        };
+
+        const fallbackTimer = setTimeout(() => {
+          debugLog.warn("AudioElement", `canplaythrough timeout (3s) — switching to canplay fallback for block ${blockIdx}`);
+          audio.addEventListener("canplay", onReady, { once: true });
+        }, 3_000);
+
+        const hardTimer = setTimeout(() => {
+          debugLog.warn("AudioElement", `Hard timeout (6s) — proceeding anyway for block ${blockIdx} readyState=${audio.readyState}`);
+          settle(resolve);
+        }, 6_000);
+
+        audio.addEventListener("canplaythrough", onReady,   { once: true });
+        audio.addEventListener("canplay",        onCanPlay, { once: true });
+        audio.addEventListener("error",          onErr,     { once: true });
+      });
+
+      if (!shouldPlayRef.current) {
+        debugLog.debug("AudioPlayer", `shouldPlay=false after load for block ${blockIdx} — aborting`);
+        setStatus("idle");
+        return;
+      }
+
+      debugLog.debug("AudioElement", `Calling audio.play() for block ${blockIdx}`);
+      await audio.play();
+      setStatus("playing");
+
+      debugLog.info("AudioPlayer", `▶▶ Audio playing block ${blockIdx} — duration=${audio.duration?.toFixed(2)}s`);
+
+      prefetchAhead(blockIdx);
+
+    } catch (err) {
+      if ((err as Error).name === "AbortError") {
+        debugLog.debug("AudioPlayer", `Block ${blockIdx} aborted`);
+        setStatus("idle");
+        return;
+      }
+
+      if (err instanceof AudioHttpError && !err.retryable) {
+        shouldPlayRef.current = false;
+        playingBlockIdxRef.current = -1;
+        setErrorMessage(err.message);
+        setStatus("error");
+        return;
+      }
+
+      debugLog.error("AudioPlayer", `Block ${blockIdx} failed — will skip`, {
+        error: (err as Error).message,
+        shouldPlay: shouldPlayRef.current,
+        nextBlock: playingBlockIdxRef.current + 1,
+      });
+
+      if (shouldPlayRef.current) {
+        const next = playingBlockIdxRef.current + 1;
+        debugLog.warn("AudioPlayer", `Auto-skipping block ${blockIdx} → ${next}`);
+        setTimeout(() => {
+          if (shouldPlayRef.current) playBlockRef.current(next);
+        }, SKIP_DELAY_MS);
+        setStatus("loading");
+      } else {
+        setStatus("idle");
+      }
+    }
+  }, [fetchBlock, prefetchAhead, provider]);
+
+  useEffect(() => { playBlockRef.current = playBlock; }, [playBlock]);
+
+  /* ─────────────────────── Create HTMLAudioElement (once) ── */
   useEffect(() => {
     const audio = new Audio();
     audioRef.current = audio;
+    debugLog.info("AudioElement", "HTMLAudioElement created");
+
+    const onTimeUpdate = () => {
+      const bidx = playingBlockIdxRef.current;
+      const bks  = blocksRef.current;
+      if (bidx < 0 || bidx >= bks.length) return;
+      const block = bks[bidx];
+      if (!block || audio.duration <= 0) return;
+      const progress   = audio.currentTime / audio.duration;
+      const inBlockIdx = estimateSentenceInBlock(block, progress);
+      const globalIdx  = block.startSentenceIdx + inBlockIdx;
+      if (globalIdx !== currentSentenceRef.current) {
+        onSentenceChangeRef.current(globalIdx);
+      }
+    };
 
     const onEnded = () => {
-      if (!shouldPlayRef.current) return;
-      const next = playingIdxRef.current + 1;
-      if (next < sentencesRef.current.length) {
-        playSentenceRef.current(next);
-      } else {
-        shouldPlayRef.current = false;
-        playingIdxRef.current = -1;
-        setStatus("idle");
-        setCurrentStyle("narration");
-        onChapterCompleteRef.current?.();
+      const bidx = playingBlockIdxRef.current;
+      debugLog.info("AudioElement", `ended event — block ${bidx} shouldPlay=${shouldPlayRef.current}`);
+      if (!shouldPlayRef.current) {
+        debugLog.debug("AudioPlayer", "ended: shouldPlay=false, staying idle");
+        return;
       }
+      const nextBlock = bidx + 1;
+      debugLog.info("AudioPlayer", `Block ${bidx} finished → advancing to block ${nextBlock}`);
+      playBlockRef.current(nextBlock);
     };
 
     const onError = (e: Event) => {
       const src = (e.target as HTMLAudioElement).src;
       if (!src || src === "" || src === window.location.href) return;
-      // Erro durante playback — tenta avançar para próxima frase
-      if (shouldPlayRef.current) {
-        const next = playingIdxRef.current + 1;
-        if (next < sentencesRef.current.length) {
-          setTimeout(() => playSentenceRef.current(next), SKIP_DELAY_MS);
-        } else {
-          shouldPlayRef.current = false;
-          setStatus("error");
+      const err = (e.target as HTMLAudioElement).error;
+      debugLog.error("AudioElement", `error event during playback`, {
+        code: err?.code,
+        message: err?.message,
+        src: src.slice(0, 60),
+        shouldPlay: shouldPlayRef.current,
+        blockIdx: playingBlockIdxRef.current,
+      });
+      if (!shouldPlayRef.current) return;
+      const next = playingBlockIdxRef.current + 1;
+      debugLog.warn("AudioPlayer", `Recovering from playback error — skipping to block ${next}`);
+      setTimeout(() => {
+        if (shouldPlayRef.current) playBlockRef.current(next);
+      }, SKIP_DELAY_MS);
+    };
+
+    const onStall = () => {
+      if (!shouldPlayRef.current || audio.paused) return;
+      debugLog.warn("AudioElement", `stalled event — block ${playingBlockIdxRef.current}`, {
+        currentTime: audio.currentTime,
+        readyState: audio.readyState,
+        networkState: audio.networkState,
+      });
+      const currentTime = audio.currentTime;
+      audio.pause();
+      setTimeout(() => {
+        if (!shouldPlayRef.current) return;
+        if (audio.src && audio.src !== window.location.href) {
+          debugLog.info("AudioElement", "Attempting stall recovery (pause/play)");
+          audio.currentTime = currentTime;
+          audio.play().catch((err) => {
+            debugLog.error("AudioElement", `Stall recovery failed: ${(err as Error).message} — skipping block`);
+            const next = playingBlockIdxRef.current + 1;
+            playBlockRef.current(next);
+          });
         }
+      }, 500);
+    };
+
+    const onWaiting = () => {
+      if (shouldPlayRef.current) {
+        debugLog.debug("AudioElement", `waiting event — block ${playingBlockIdxRef.current} currentTime=${audio.currentTime.toFixed(2)}s`);
       }
     };
 
-    audio.addEventListener("ended", onEnded);
-    audio.addEventListener("error", onError);
+    const onSuspend = () => {
+      debugLog.debug("AudioElement", `suspend event — block ${playingBlockIdxRef.current} readyState=${audio.readyState}`);
+    };
+
+    const onAbort = () => {
+      debugLog.debug("AudioElement", `abort event — block ${playingBlockIdxRef.current}`);
+    };
+
+    const onPlay = () => {
+      debugLog.debug("AudioElement", `play event — block ${playingBlockIdxRef.current}`);
+    };
+
+    const onPause = () => {
+      debugLog.debug("AudioElement", `pause event — block ${playingBlockIdxRef.current} shouldPlay=${shouldPlayRef.current}`);
+    };
+
+    audio.addEventListener("timeupdate", onTimeUpdate);
+    audio.addEventListener("ended",      onEnded);
+    audio.addEventListener("error",      onError);
+    audio.addEventListener("stalled",    onStall);
+    audio.addEventListener("waiting",    onWaiting);
+    audio.addEventListener("suspend",    onSuspend);
+    audio.addEventListener("abort",      onAbort);
+    audio.addEventListener("play",       onPlay);
+    audio.addEventListener("pause",      onPause);
 
     return () => {
+      debugLog.info("AudioElement", "HTMLAudioElement destroyed — cleaning up");
       shouldPlayRef.current = false;
       audio.pause();
       audio.removeAttribute("src");
-      audio.removeEventListener("ended", onEnded);
-      audio.removeEventListener("error", onError);
-      revokeUrl(currentUrlRef.current);
-      revokeUrl(prefetchUrlRef.current);
-      prefetchAbortRef.current?.abort();
+      audio.removeEventListener("timeupdate", onTimeUpdate);
+      audio.removeEventListener("ended",      onEnded);
+      audio.removeEventListener("error",      onError);
+      audio.removeEventListener("stalled",    onStall);
+      audio.removeEventListener("waiting",    onWaiting);
+      audio.removeEventListener("suspend",    onSuspend);
+      audio.removeEventListener("abort",      onAbort);
+      audio.removeEventListener("play",       onPlay);
+      audio.removeEventListener("pause",      onPause);
+      for (const url of cacheRef.current.values()) URL.revokeObjectURL(url);
+      cacheRef.current.clear();
+      cacheOrderRef.current = [];
     };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* ── Busca áudio com retry automático e timeout ── */
-  const fetchAudio = useCallback(async (
-    text: string,
-    style: string,
-    v: string,
-    signal?: AbortSignal,
-  ): Promise<string> => {
-    const base = (import.meta.env.BASE_URL ?? "").replace(/\/$/, "");
+  /* ── When blocks change, update the ref silently.
+   *    DO NOT stop playback — voice assignments load async after characters
+   *    are fetched, which would always interrupt the first block. The current
+   *    block is already fetched and playing; future blocks will use the new
+   *    layout automatically via blocksRef. Only sentence count changes
+   *    (chapter navigation) justify a hard stop — those are handled by the
+   *    chapter transition logic in the reader page.
+   * ── */
+  useEffect(() => {
+    const prev = blocksRef.current;
+    blocksRef.current = blocks;
+    if (prev === blocks) return;
 
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    debugLog.debug("AudioPlayer", "Blocks rebuilt", {
+      newBlockCount: blocks.length,
+      wasPlaying: shouldPlayRef.current,
+    });
 
-      if (attempt > 0) {
-        // backoff: 500ms, 1000ms
-        await new Promise((r) => setTimeout(r, 500 * attempt));
-        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      }
+    // Cancel stale prefetch requests — they were for the old block layout
+    for (const ac of prefetchAbortsRef.current.values()) ac.abort();
+    prefetchAbortsRef.current.clear();
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-      // Combina o sinal externo com o timeout
-      signal?.addEventListener("abort", () => controller.abort(), { once: true });
-
-      try {
-        const res = await fetch(`${base}/api/tts/synthesize`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: text.trim(), voice: v, rate: rateRef.current, style }),
-          signal: controller.signal,
-        });
-
-        if (!res.ok) {
-          const msg = `TTS ${res.status}`;
-          if (attempt < MAX_RETRIES) { console.warn(`[AudioPlayer] ${msg}, tentativa ${attempt + 1}`); continue; }
-          throw new Error(msg);
-        }
-
-        const blob = await res.blob();
-        if (blob.size < 512) {
-          if (attempt < MAX_RETRIES) { console.warn(`[AudioPlayer] blob muito pequeno (${blob.size}B), retry ${attempt + 1}`); continue; }
-          throw new Error("Áudio vazio recebido");
-        }
-
-        return URL.createObjectURL(blob);
-      } catch (err) {
-        if ((err as Error).name === "AbortError") throw err;
-        if (attempt < MAX_RETRIES) {
-          console.warn(`[AudioPlayer] erro na tentativa ${attempt + 1}:`, err);
-          continue;
-        }
-        throw err;
-      } finally {
-        clearTimeout(timer);
-      }
+    // Re-launch prefetch for the new layout if currently playing
+    if (shouldPlayRef.current && playingBlockIdxRef.current >= 0) {
+      prefetchAhead(playingBlockIdxRef.current);
     }
+  }, [blocks, prefetchAhead]);
 
-    throw new Error("Esgotadas todas as tentativas");
-  }, []);
-
-  /* ── Para tudo ── */
-  const stopAudio = useCallback(() => {
+  /* ─────────────────────────────────── Stop all ── */
+  const stopAll = useCallback(() => {
+    debugLog.info("AudioPlayer", `Stop requested — was shouldPlay=${shouldPlayRef.current} block=${playingBlockIdxRef.current}`);
     shouldPlayRef.current = false;
-    prefetchAbortRef.current?.abort();
-    prefetchAbortRef.current = null;
+    fetchAbortRef.current?.abort();
+    for (const ac of prefetchAbortsRef.current.values()) ac.abort();
+    prefetchAbortsRef.current.clear();
     const audio = audioRef.current;
     if (audio) { audio.pause(); audio.removeAttribute("src"); }
-    revokeUrl(currentUrlRef.current);
-    revokeUrl(prefetchUrlRef.current);
-    currentUrlRef.current  = null;
-    prefetchUrlRef.current = null;
-    prefetchIdxRef.current = -1;
-    playingIdxRef.current  = -1;
+    playingBlockIdxRef.current = -1;
     setStatus("idle");
     setCurrentStyle("narration");
   }, []);
 
-  /* ── Pré-carrega próxima frase (sem bloquear reprodução) ── */
-  const prefetchNext = useCallback(async (idx: number) => {
-    const sents = sentencesRef.current;
-    const v     = getVoiceForIdx(idx);
-    if (idx >= sents.length || !sents[idx]?.trim()) return;
-    const style = immersiveRef.current ? detectStyle(sents[idx]) : "narration";
-
-    if (
-      prefetchIdxRef.current === idx &&
-      prefetchVoiceRef.current === v &&
-      prefetchStyleRef.current === style &&
-      prefetchUrlRef.current
-    ) return;
-
-    // Cancela prefetch anterior se ainda em andamento
-    prefetchAbortRef.current?.abort();
-    const abort = new AbortController();
-    prefetchAbortRef.current = abort;
-
-    prefetchIdxRef.current   = idx;
-    prefetchVoiceRef.current = v;
-    prefetchStyleRef.current = style;
-
-    try {
-      const url = await fetchAudio(sents[idx], style, v, abort.signal);
-      if (abort.signal.aborted) { revokeUrl(url); return; }
-      revokeUrl(prefetchUrlRef.current);
-      prefetchUrlRef.current = url;
-    } catch {
-      if (!abort.signal.aborted) {
-        prefetchUrlRef.current = null;
-        prefetchIdxRef.current = -1;
-      }
+  /* ── Find block index for a sentence index ── */
+  const findBlockForSentence = useCallback((sentenceIdx: number): number => {
+    const bks = blocksRef.current;
+    for (let i = bks.length - 1; i >= 0; i--) {
+      if (bks[i].startSentenceIdx <= sentenceIdx) return i;
     }
-  }, [fetchAudio, getVoiceForIdx]);
+    return 0;
+  }, []);
 
-  /* ── Toca uma frase específica ── */
-  const playSentence = useCallback(async (idx: number) => {
-    const sents = sentencesRef.current;
-    const v     = getVoiceForIdx(idx);
-
-    if (idx >= sents.length || !sents[idx]?.trim()) {
-      stopAudio();
-      return;
-    }
-
-    const style = immersiveRef.current ? detectStyle(sents[idx]) : "narration";
-    setStatus("loading");
-    setCurrentStyle(style as VoiceStyle);
-    playingIdxRef.current = idx;
-    onSentenceChangeRef.current(idx);
-
-    try {
-      let url: string;
-
-      // Usa pré-carregamento se disponível e válido
-      if (
-        prefetchIdxRef.current   === idx &&
-        prefetchVoiceRef.current === v   &&
-        prefetchStyleRef.current === style &&
-        prefetchUrlRef.current
-      ) {
-        url = prefetchUrlRef.current;
-        prefetchUrlRef.current = null;
-        prefetchIdxRef.current = -1;
-      } else {
-        // Cancela qualquer prefetch em andamento para evitar requisições concorrentes
-        prefetchAbortRef.current?.abort();
-        prefetchAbortRef.current = null;
-        url = await fetchAudio(sents[idx], style, v);
-      }
-
-      if (!shouldPlayRef.current) { revokeUrl(url); setStatus("idle"); return; }
-
-      revokeUrl(currentUrlRef.current);
-      currentUrlRef.current = url;
-
-      const audio = audioRef.current!;
-
-      // Limpa listeners antigos antes de setar novo src
-      audio.pause();
-      audio.src = url;
-      audio.load();
-
-      // Aguarda áudio estar pronto — com fallback por timeout
-      if (audio.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-        await new Promise<void>((resolve, reject) => {
-          const cleanup = () => {
-            audio.removeEventListener("canplay", onReady);
-            audio.removeEventListener("error",   onErr);
-          };
-          const onReady = () => { cleanup(); resolve(); };
-          const onErr   = () => { cleanup(); reject(new Error("Audio load error")); };
-          audio.addEventListener("canplay", onReady, { once: true });
-          audio.addEventListener("error",   onErr,   { once: true });
-
-          // Fallback: se canplay não disparar em 3s, tenta assim mesmo
-          setTimeout(() => { cleanup(); resolve(); }, 3_000);
-        });
-      }
-
-      if (!shouldPlayRef.current) { setStatus("idle"); return; }
-
-      await audio.play();
-      setStatus("playing");
-
-      // Pré-carrega a próxima frase enquanto esta toca
-      prefetchNext(idx + 1);
-
-    } catch (err) {
-      const name = (err as Error)?.name;
-      if (name === "AbortError") { setStatus("idle"); return; }
-
-      console.error("[AudioPlayer] erro ao reproduzir frase", idx, err);
-
-      if (shouldPlayRef.current) {
-        // Auto-skip: tenta próxima frase em vez de parar
-        const next = playingIdxRef.current + 1;
-        if (next < sentencesRef.current.length) {
-          console.warn(`[AudioPlayer] pulando frase ${idx}, indo para ${next}`);
-          setTimeout(() => {
-            if (shouldPlayRef.current) playSentenceRef.current(next);
-          }, SKIP_DELAY_MS);
-          setStatus("loading");
-        } else {
-          setStatus("error");
-        }
-      } else {
-        setStatus("idle");
-      }
-    }
-  }, [fetchAudio, stopAudio, prefetchNext, getVoiceForIdx]);
-
-  useEffect(() => { playSentenceRef.current = playSentence; }, [playSentence]);
-
-  /* ── Controles públicos ── */
+  /* ─────────────────────────── Public controls ── */
   const play = useCallback(() => {
+    debugLog.info("AudioPlayer", `Play — from sentence ${currentSentenceRef.current} / ${sentences.length}`);
     shouldPlayRef.current = true;
-    playSentenceRef.current(currentIdx);
-  }, [currentIdx]);
+    const blockIdx = findBlockForSentence(currentSentenceRef.current);
+    debugLog.debug("AudioPlayer", `Resolved to block ${blockIdx}`);
+    playBlockRef.current(blockIdx);
+  }, [findBlockForSentence, sentences.length]);
 
   const pause = useCallback(() => {
+    debugLog.info("AudioPlayer", `Pause — block ${playingBlockIdxRef.current}`);
     shouldPlayRef.current = false;
     audioRef.current?.pause();
     setStatus("paused");
   }, []);
 
   const resume = useCallback(() => {
+    debugLog.info("AudioPlayer", `Resume — status was ${status} block=${playingBlockIdxRef.current}`);
     shouldPlayRef.current = true;
     const audio = audioRef.current;
     if (audio && audio.src && audio.src !== window.location.href && status === "paused") {
       audio.play()
         .then(() => setStatus("playing"))
-        .catch(() => { shouldPlayRef.current = true; playSentenceRef.current(currentIdx); });
+        .catch((err) => {
+          debugLog.warn("AudioPlayer", `Resume play() failed: ${(err as Error).message} — re-fetching block`);
+          const blockIdx = findBlockForSentence(currentSentenceRef.current);
+          playBlockRef.current(blockIdx);
+        });
     } else {
-      playSentenceRef.current(currentIdx);
+      const blockIdx = findBlockForSentence(currentSentenceRef.current);
+      debugLog.debug("AudioPlayer", `Resume: no src — starting from block ${blockIdx}`);
+      playBlockRef.current(blockIdx);
     }
-  }, [currentIdx, status]);
+  }, [status, findBlockForSentence]);
 
   const skipBack = useCallback(() => {
     const newIdx = Math.max(0, currentIdx - 1);
-    if (shouldPlayRef.current) playSentenceRef.current(newIdx);
-    else onSentenceChangeRef.current(newIdx);
-  }, [currentIdx]);
+    debugLog.debug("AudioPlayer", `Skip back → sentence ${newIdx}`);
+    if (shouldPlayRef.current) {
+      onSentenceChangeRef.current(newIdx);
+      const blockIdx = findBlockForSentence(newIdx);
+      playBlockRef.current(blockIdx);
+    } else {
+      onSentenceChangeRef.current(newIdx);
+    }
+  }, [currentIdx, findBlockForSentence]);
 
   const skipForward = useCallback(() => {
     const newIdx = Math.min(sentences.length - 1, currentIdx + 1);
-    if (shouldPlayRef.current) playSentenceRef.current(newIdx);
-    else onSentenceChangeRef.current(newIdx);
-  }, [currentIdx, sentences.length]);
+    debugLog.debug("AudioPlayer", `Skip forward → sentence ${newIdx}`);
+    if (shouldPlayRef.current) {
+      onSentenceChangeRef.current(newIdx);
+      const blockIdx = findBlockForSentence(newIdx);
+      playBlockRef.current(blockIdx);
+    } else {
+      onSentenceChangeRef.current(newIdx);
+    }
+  }, [currentIdx, sentences.length, findBlockForSentence]);
 
   const handleRateChange = useCallback((newRate: number) => {
+    debugLog.info("AudioPlayer", `Rate changed: ${rate}% → ${newRate}%`);
     setRate(newRate);
-    if (shouldPlayRef.current) stopAudio();
-  }, [stopAudio]);
+    if (shouldPlayRef.current) stopAll();
+  }, [rate, stopAll]);
 
+  /* ─────────────────────────────────── UI ── */
   const isPlaying = status === "playing";
   const isLoading = status === "loading";
 
@@ -460,7 +889,7 @@ export function AudioPlayer({
 
   return (
     <div className="flex flex-col gap-3 w-full">
-      {/* Barra de progresso */}
+      {/* Progress bar */}
       <div className="flex items-center gap-3">
         <span className="text-xs font-mono text-muted-foreground w-16 shrink-0 tabular-nums">
           {currentIdx + 1} / {sentences.length}
@@ -471,7 +900,7 @@ export function AudioPlayer({
             style={{ width: `${progressPct}%` }}
           />
         </div>
-        {immersive && isPlaying && (
+        {provider === "edge" && immersive && isPlaying && (
           <div className={`flex items-center gap-1 text-[10px] font-medium shrink-0 ${STYLE_COLORS[currentStyle]}`}>
             <Sparkles className="w-3 h-3" />
             <span>{STYLE_LABELS[currentStyle]}</span>
@@ -479,9 +908,9 @@ export function AudioPlayer({
         )}
       </div>
 
-      {/* Controles */}
+      {/* Controls */}
       <div className="flex items-center justify-between gap-4 flex-wrap">
-        {/* Play/Pause/Skip */}
+        {/* Play / Pause / Skip */}
         <div className="flex items-center gap-2">
           <Button
             variant="ghost" size="icon"
@@ -529,7 +958,7 @@ export function AudioPlayer({
 
           {(isPlaying || isLoading) && (
             <Button
-              variant="ghost" size="icon" onClick={stopAudio}
+              variant="ghost" size="icon" onClick={stopAll}
               className="h-8 w-8 text-muted-foreground hover:text-foreground"
               data-testid="btn-stop"
             >
@@ -540,7 +969,7 @@ export function AudioPlayer({
           {isPlaying && <WaveformViz />}
         </div>
 
-        {/* Controle de velocidade */}
+        {/* Speed control */}
         <div className="flex items-center gap-2">
           <Gauge className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
           <Slider
@@ -558,7 +987,7 @@ export function AudioPlayer({
 
       {status === "error" && (
         <p className="text-xs text-destructive">
-          Falha no áudio — verifique sua conexão e tente novamente.
+          {errorMessage || "Falha no áudio — verifique sua conexão e tente novamente."}
         </p>
       )}
     </div>

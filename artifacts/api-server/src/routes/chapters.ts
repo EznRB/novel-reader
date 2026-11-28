@@ -8,6 +8,7 @@ import {
 } from "@workspace/api-zod";
 import { openai } from "@workspace/integrations-openai-ai-server";
 import { logger } from "../lib/logger";
+import { ownedBookWhere } from "../middlewares/clerkAuthMiddleware";
 
 const router: IRouter = Router();
 
@@ -19,7 +20,7 @@ router.get("/books/:id/chapters", async (req, res): Promise<void> => {
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, params.data.id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
   if (!book) {
     res.status(404).json({ error: "Livro não encontrado" });
     return;
@@ -39,6 +40,12 @@ router.get("/books/:id/chapters/:chapterNumber", async (req, res): Promise<void>
   const params = GetChapterParams.safeParse(req.params);
   if (!params.success) {
     res.status(400).json({ error: params.error.message });
+    return;
+  }
+
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
+  if (!book) {
+    res.status(404).json({ error: "Capítulo não encontrado" });
     return;
   }
 
@@ -65,6 +72,12 @@ router.get("/books/:id/chapters/:chapterNumber/summary", async (req, res): Promi
   const params = GetChapterSummaryParams.safeParse(req.params);
   if (!params.success) {
     res.status(400).json({ error: params.error.message });
+    return;
+  }
+
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
+  if (!book) {
+    res.status(404).json({ error: "Capítulo não encontrado" });
     return;
   }
 

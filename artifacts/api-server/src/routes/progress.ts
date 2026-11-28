@@ -6,6 +6,7 @@ import {
   UpdateReadingProgressParams,
   UpdateReadingProgressBody,
 } from "@workspace/api-zod";
+import { ownedBookWhere } from "../middlewares/clerkAuthMiddleware";
 
 const router: IRouter = Router();
 
@@ -17,7 +18,7 @@ router.get("/books/:id/progress", async (req, res): Promise<void> => {
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, params.data.id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
   if (!book) {
     res.status(404).json({ error: "Book not found" });
     return;
@@ -57,6 +58,12 @@ router.put("/books/:id/progress", async (req, res): Promise<void> => {
   const parsed = UpdateReadingProgressBody.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.message });
+    return;
+  }
+
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
+  if (!book) {
+    res.status(404).json({ error: "Book not found" });
     return;
   }
 

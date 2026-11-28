@@ -7,6 +7,8 @@ import {
 } from "@workspace/api-zod";
 import { openai } from "@workspace/integrations-openai-ai-server";
 import { logger } from "../lib/logger";
+import { ownedBookWhere } from "../middlewares/clerkAuthMiddleware";
+import { resolveSafeChapterLimit } from "../lib/ai-safety";
 
 const router: IRouter = Router();
 
@@ -24,21 +26,22 @@ router.post("/books/:id/ask", async (req, res): Promise<void> => {
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, params.data.id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
   if (!book) {
     res.status(404).json({ error: "Book not found" });
     return;
   }
 
-  // Determine up to which chapter to include
-  let upToChapter = parsed.data.upToChapter ?? null;
-  if (!upToChapter) {
-    const [progress] = await db
-      .select()
-      .from(readingProgressTable)
-      .where(eq(readingProgressTable.bookId, params.data.id));
-    upToChapter = progress?.currentChapter ?? book.totalChapters;
-  }
+  // The client can request a narrower range, but never chapters beyond saved progress.
+  const [progress] = await db
+    .select({ currentChapter: readingProgressTable.currentChapter })
+    .from(readingProgressTable)
+    .where(eq(readingProgressTable.bookId, params.data.id));
+  const upToChapter = resolveSafeChapterLimit(
+    book.totalChapters,
+    progress?.currentChapter,
+    parsed.data.upToChapter,
+  );
 
   const chapters = await db
     .select({ chapterNumber: chaptersTable.chapterNumber, content: chaptersTable.content, title: chaptersTable.title })
@@ -64,8 +67,9 @@ router.post("/books/:id/ask", async (req, res): Promise<void> => {
         {
           role: "system",
           content: `You are a knowledgeable literary assistant helping a reader understand a novel called "${book.title}"${book.author ? ` by ${book.author}` : ""}.
-You have access to chapters 1 through ${upToChapter} of the story.
+You have excerpts from chapters 1 through ${upToChapter} of the story; the excerpts may omit passages.
 Answer questions based ONLY on the text provided. If something hasn't been revealed yet, say so.
+If the provided excerpts do not support an answer, say that the available excerpts do not contain it.
 Do not speculate or invent information beyond what is in the text.`,
         },
         {

@@ -6,19 +6,31 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import { useAuth } from "@/hooks/use-auth";
+import { useAuth, useClerk, useUser } from "@clerk/react";
 import {
   useListBooks,
   useGetRecentActivity,
+  getListBooksQueryKey,
+  getGetRecentActivityQueryKey,
 } from "@workspace/api-client-react";
 
 const fadeUp = { hidden: { opacity: 0, y: 12 }, show: { opacity: 1, y: 0, transition: { duration: 0.22 } } };
 const stagger = { hidden: {}, show: { transition: { staggerChildren: 0.06 } } };
 
 export default function ProfilePage() {
-  const { user, isLoading: authLoading, isAuthenticated, login, logout } = useAuth();
-  const { data: books } = useListBooks();
-  const { data: recent } = useGetRecentActivity();
+  const { isLoaded: authLoaded, isSignedIn } = useAuth();
+  const { user } = useUser();
+  const { signOut } = useClerk();
+  const authReady = authLoaded && Boolean(isSignedIn);
+  const { data: books } = useListBooks({
+    query: { queryKey: getListBooksQueryKey(), enabled: authReady },
+  });
+  const { data: recent } = useGetRecentActivity({
+    query: { queryKey: getGetRecentActivityQueryKey(), enabled: authReady },
+  });
+  const authLoading = !authLoaded;
+  const isAuthenticated = Boolean(isSignedIn);
+  const basePath = (import.meta.env.BASE_URL ?? "").replace(/\/$/, "");
 
   const totalBooks = books?.length ?? 0;
   const favoriteCount = books?.filter((b) => b.isFavorite).length ?? 0;
@@ -27,7 +39,9 @@ export default function ProfilePage() {
   const totalWords = books?.reduce((sum, b) => sum + b.totalWords, 0) ?? 0;
 
   const displayName = user
-    ? [user.firstName, user.lastName].filter(Boolean).join(" ") || user.email || "Reader"
+    ? [user.firstName, user.lastName].filter(Boolean).join(" ") ||
+      user.primaryEmailAddress?.emailAddress ||
+      "Reader"
     : "Reader";
 
   const initials = user
@@ -63,9 +77,9 @@ export default function ProfilePage() {
               <div className="w-24 h-24 rounded-full bg-secondary flex items-center justify-center">
                 <Loader2 className="w-7 h-7 animate-spin text-muted-foreground" />
               </div>
-            ) : user?.profileImageUrl ? (
+            ) : user?.imageUrl ? (
               <img
-                src={user.profileImageUrl}
+                src={user.imageUrl}
                 alt={displayName}
                 className="w-24 h-24 rounded-full object-cover border-2 border-primary/40 shadow-lg shadow-primary/10"
               />
@@ -78,8 +92,8 @@ export default function ProfilePage() {
 
           <motion.div variants={fadeUp} className="space-y-1">
             <h1 className="text-2xl font-bold text-foreground">{displayName}</h1>
-            {user?.email && (
-              <p className="text-sm text-muted-foreground">{user.email}</p>
+            {user?.primaryEmailAddress?.emailAddress && (
+              <p className="text-sm text-muted-foreground">{user.primaryEmailAddress.emailAddress}</p>
             )}
             <p className="text-xs text-muted-foreground font-mono">
               {(totalWords / 1000).toFixed(0)}k words in library
@@ -88,16 +102,17 @@ export default function ProfilePage() {
 
           <motion.div variants={fadeUp}>
             {isAuthenticated ? (
-              <Button variant="outline" size="sm" onClick={logout} className="gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => signOut({ redirectUrl: basePath || "/" })}
+                className="gap-2"
+              >
                 <LogOut className="w-3.5 h-3.5" /> Sign Out
               </Button>
             ) : !authLoading ? (
-              <Button
-                size="sm"
-                onClick={login}
-                className="gap-2 bg-primary hover:bg-primary/90 text-primary-foreground"
-              >
-                <LogIn className="w-3.5 h-3.5" /> Sign In with Replit
+              <Button asChild size="sm" className="gap-2 bg-primary hover:bg-primary/90 text-primary-foreground">
+                <Link href="/sign-in"><LogIn className="w-3.5 h-3.5" /> Sign In</Link>
               </Button>
             ) : null}
           </motion.div>
@@ -136,12 +151,12 @@ export default function ProfilePage() {
             <div>
               <p className="text-sm font-medium text-foreground">Sign in to identify your profile</p>
               <p className="text-xs text-muted-foreground mt-1">
-                Your library lives in the database. Sign in with your Replit account to associate a profile name and avatar.
+                 Entre com Google ou e-mail para associar seu perfil, avatar e biblioteca.
               </p>
             </div>
-            <Button size="sm" onClick={login} className="gap-2 bg-primary hover:bg-primary/90 text-primary-foreground">
-              <LogIn className="w-3.5 h-3.5" /> Sign In with Replit
-            </Button>
+             <Button asChild size="sm" className="gap-2 bg-primary hover:bg-primary/90 text-primary-foreground">
+               <Link href="/sign-in"><LogIn className="w-3.5 h-3.5" /> Entrar na conta</Link>
+             </Button>
           </motion.div>
         )}
 

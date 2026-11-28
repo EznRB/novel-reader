@@ -7,6 +7,7 @@ import {
 } from "@workspace/api-zod";
 import { openai } from "@workspace/integrations-openai-ai-server";
 import { logger } from "../lib/logger";
+import { ownedBookWhere } from "../middlewares/clerkAuthMiddleware";
 
 const router: IRouter = Router();
 
@@ -22,16 +23,19 @@ const NARRATOR_VOICE = "pt-BR-AntonioNeural";
  * Cada personagem principal recebe uma voz exclusiva e permanente.
  * Protagonistas/antagonistas recebem vozes desse pool.
  */
-const MAIN_MALE_VOICES   = ["pt-BR-DonatoNeural", "pt-BR-FranciscoNeural", "pt-BR-JulioNeural", "pt-BR-HumbertoNeural"];
-const MAIN_FEMALE_VOICES = ["pt-BR-FranciscaNeural", "pt-BR-BrendaNeural", "pt-BR-ElzaNeural", "pt-BR-ManuelaNeural"];
+// Keep this list in sync with the voices actually returned by /tts/voices.
+// The old Donato/Fabio/Giovanna/etc. names are not available in the current
+// Edge TTS catalog and make synthesis fail with a generic 500 response.
+const MAIN_MALE_VOICES   = ["pt-PT-DuarteNeural"];
+const MAIN_FEMALE_VOICES = ["pt-BR-FranciscaNeural", "pt-BR-ThalitaMultilingualNeural"];
 
 /**
  * Voz compartilhada para PERSONAGENS SECUNDÁRIOS E FIGURANTES.
  * Todos os personagens desse tier compartilham uma voz por gênero.
  */
-const DEFAULT_MALE_VOICE   = "pt-BR-FabioNeural";
-const DEFAULT_FEMALE_VOICE = "pt-BR-GiovannaNeural";
-const DEFAULT_UNKNOWN_VOICE = "pt-BR-FabioNeural";
+const DEFAULT_MALE_VOICE   = "pt-PT-DuarteNeural";
+const DEFAULT_FEMALE_VOICE = "pt-BR-ThalitaMultilingualNeural";
+const DEFAULT_UNKNOWN_VOICE = "pt-PT-DuarteNeural";
 
 // GET /books/:id/characters
 router.get("/books/:id/characters", async (req, res): Promise<void> => {
@@ -41,7 +45,7 @@ router.get("/books/:id/characters", async (req, res): Promise<void> => {
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, params.data.id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
   if (!book) {
     res.status(404).json({ error: "Livro não encontrado" });
     return;
@@ -64,7 +68,7 @@ router.post("/books/:id/characters", async (req, res): Promise<void> => {
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, params.data.id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
   if (!book) {
     res.status(404).json({ error: "Livro não encontrado" });
     return;
@@ -186,7 +190,7 @@ router.post("/books/:id/characters/assign-voices", async (req, res): Promise<voi
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, bookId));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, bookId));
   if (!book) {
     res.status(404).json({ error: "Livro não encontrado" });
     return;

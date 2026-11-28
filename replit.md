@@ -1,6 +1,6 @@
 # NoveLit
 
-A personal novel reading web app with library management, TXT import, immersive TTS reader (Edge TTS via backend), AI chapter summaries, character extraction, AI Q&A, PDF/EPUB export, book cover upload, delete books, and a profile page with Replit Auth.
+A personal novel reading web app with library management, TXT/EPUB import, immersive TTS reader (Edge TTS via backend), AI chapter summaries, character extraction, AI Q&A, PDF/EPUB export, book cover upload, delete books, and a profile page with Clerk authentication.
 
 ## Run & Operate
 
@@ -18,7 +18,7 @@ A personal novel reading web app with library management, TXT import, immersive 
 - **Database:** PostgreSQL + Drizzle ORM
 - **AI:** OpenAI via Replit AI Integrations (`lib/integrations-openai-ai-server`)
 - **TTS:** `msedge-tts` — Microsoft Edge free neural TTS, streamed as MP3 from `/api/tts/synthesize`; supports `style` param (narration/dialogue/cheerful/sad/excited/angry/whisper) mapped to prosody adjustments
-- **Auth:** Replit OIDC (openid-client), session stored via cookie-parser + express-session
+- **Auth:** Clerk with Google sign-in; local `users.id` remains the stable bridge for migrated accounts
 - **Export:** `pdfkit` (PDF), `epub-gen-memory` (EPUB) — both externalized in esbuild
 - **Routing:** wouter
 - **API client:** Orval-generated React Query hooks (`@workspace/api-client-react`)
@@ -34,11 +34,10 @@ artifacts/novel-reader/     # React frontend
     book-detail.tsx         # Book overview, chapters list, characters, stats, cover upload, delete
     reader.tsx              # Immersive TTS reader: cinematic mode, keyboard shortcuts, sentence highlighting
     ask.tsx                 # AI Q&A chat interface
-    profile.tsx             # Profile page: Replit Auth, reading stats
+    profile.tsx             # Profile page: Clerk identity, avatar, and reading stats
   src/components/
     audio-player.tsx        # Edge TTS player: sentiment-based voice styles, immersive mode, waveform
   src/hooks/
-    use-auth.ts             # Replit Auth hook (OIDC login/logout/user)
 artifacts/api-server/       # Express API
   src/routes/
     books.ts                # Books CRUD + chapter auto-parse + stats
@@ -84,7 +83,7 @@ lib/integrations-openai-ai-server/  # Pre-configured OpenAI client + utilities
 - **Export:** Download book as PDF or EPUB from the book detail page
 - **Cover Upload:** Click the cover art on book detail to upload a custom image (JPEG/PNG/WebP/GIF)
 - **Delete:** Trash icon on book cards (hover) and book detail header with confirmation dialog
-- **Profile:** `/profile` page with Replit Auth sign-in, avatar, name, and reading stats
+- **Profile:** `/profile` page with Clerk sign-in, avatar, name, and reading stats
 
 ## User preferences
 

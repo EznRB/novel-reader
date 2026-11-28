@@ -178,6 +178,8 @@ export interface RecentBook {
   /** @nullable */
   author?: string | null;
   currentChapter: number;
+  /** @nullable */
+  characterPosition: number | null;
   totalChapters: number;
   percentComplete: number;
   /** @nullable */
@@ -198,11 +200,22 @@ export interface SynthesizeSpeechBody {
   style?: string;
 }
 
+export type NvidiaSynthesizeBodyLanguage =
+  (typeof NvidiaSynthesizeBodyLanguage)[keyof typeof NvidiaSynthesizeBodyLanguage];
+
+export const NvidiaSynthesizeBodyLanguage = {
+  "pt-BR": "pt-BR",
+} as const;
+
 export interface NvidiaSynthesizeBody {
+  /**
+   * Text to synthesize; Magpie accepts at most 2000 characters per request.
+   * @maxLength 2000
+   */
   text: string;
+  /** A supported Magpie pt-BR voice ID or a NoveLit Portuguese Edge voice ID. */
   voice?: string;
-  speed?: number;
-  language?: string;
+  language?: NvidiaSynthesizeBodyLanguage;
 }
 
 export type ListTtsVoices200Item = { [key: string]: unknown };

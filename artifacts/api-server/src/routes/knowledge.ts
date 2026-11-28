@@ -3,6 +3,7 @@ import { and, eq, lte } from "drizzle-orm";
 import { db, booksTable, chaptersTable, bookKnowledgeTable, readingProgressTable } from "@workspace/db";
 import { openai } from "@workspace/integrations-openai-ai-server";
 import { logger } from "../lib/logger";
+import { ownedBookWhere } from "../middlewares/clerkAuthMiddleware";
 
 const router: IRouter = Router();
 
@@ -14,7 +15,7 @@ router.get("/books/:id/knowledge", async (req, res): Promise<void> => {
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, bookId));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, bookId));
   if (!book) {
     res.status(404).json({ error: "Livro não encontrado" });
     return;
@@ -37,7 +38,7 @@ router.post("/books/:id/knowledge/extract", async (req, res): Promise<void> => {
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, bookId));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, bookId));
   if (!book) {
     res.status(404).json({ error: "Livro não encontrado" });
     return;

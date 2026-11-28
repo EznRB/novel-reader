@@ -1732,7 +1732,7 @@ export function useListTtsVoices<
 }
 
 /**
- * @summary List available NVIDIA NIM TTS voices
+ * @summary List available NVIDIA Magpie TTS voices
  */
 export const getListNvidiaVoicesUrl = () => {
   return `/api/tts/nvidia-voices`;
@@ -1753,7 +1753,7 @@ export const getListNvidiaVoicesQueryKey = () => {
 
 export const getListNvidiaVoicesQueryOptions = <
   TData = Awaited<ReturnType<typeof listNvidiaVoices>>,
-  TError = ErrorType<unknown>,
+  TError = ErrorType<void>,
 >(options?: {
   query?: UseQueryOptions<
     Awaited<ReturnType<typeof listNvidiaVoices>>,
@@ -1780,15 +1780,15 @@ export const getListNvidiaVoicesQueryOptions = <
 export type ListNvidiaVoicesQueryResult = NonNullable<
   Awaited<ReturnType<typeof listNvidiaVoices>>
 >;
-export type ListNvidiaVoicesQueryError = ErrorType<unknown>;
+export type ListNvidiaVoicesQueryError = ErrorType<void>;
 
 /**
- * @summary List available NVIDIA NIM TTS voices
+ * @summary List available NVIDIA Magpie TTS voices
  */
 
 export function useListNvidiaVoices<
   TData = Awaited<ReturnType<typeof listNvidiaVoices>>,
-  TError = ErrorType<unknown>,
+  TError = ErrorType<void>,
 >(options?: {
   query?: UseQueryOptions<
     Awaited<ReturnType<typeof listNvidiaVoices>>,
@@ -1893,7 +1893,7 @@ export const useSynthesizeSpeech = <
 };
 
 /**
- * @summary Synthesize speech using NVIDIA NIM TTS (high quality)
+ * @summary Synthesize Brazilian Portuguese speech using NVIDIA Magpie
  */
 export const getNvidiaSynthesizeSpeechUrl = () => {
   return `/api/tts/nvidia-synthesize`;
@@ -1956,7 +1956,7 @@ export type NvidiaSynthesizeSpeechMutationBody = BodyType<NvidiaSynthesizeBody>;
 export type NvidiaSynthesizeSpeechMutationError = ErrorType<void>;
 
 /**
- * @summary Synthesize speech using NVIDIA NIM TTS (high quality)
+ * @summary Synthesize Brazilian Portuguese speech using NVIDIA Magpie
  */
 export const useNvidiaSynthesizeSpeech = <
   TError = ErrorType<void>,

@@ -452,7 +452,7 @@ paths:
     get:
       operationId: listNvidiaVoices
       tags: [tts]
-      summary: List available NVIDIA NIM TTS voices
+      summary: List available NVIDIA Magpie TTS voices
       responses:
         "200":
           description: Available NVIDIA voices
@@ -462,6 +462,12 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/NvidiaVoice"
+        "503":
+          description: NVIDIA API key is not configured
+        "502":
+          description: NVIDIA voice service is unavailable
+        "429":
+          description: NVIDIA rate limit reached
 
   /tts/synthesize:
     post:
@@ -487,7 +493,7 @@ paths:
     post:
       operationId: nvidiaSynthesizeSpeech
       tags: [tts]
-      summary: Synthesize speech using NVIDIA NIM TTS (high quality)
+      summary: Synthesize Brazilian Portuguese speech using NVIDIA Magpie
       requestBody:
         required: true
         content:
@@ -496,14 +502,22 @@ paths:
               $ref: "#/components/schemas/NvidiaSynthesizeBody"
       responses:
         "200":
-          description: Audio stream (audio/mpeg)
+          description: Complete WAV audio file
           content:
-            audio/mpeg:
+            audio/wav:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: Invalid text, language, or voice
+        "429":
+          description: NVIDIA rate limit reached
         "503":
-          description: NVIDIA API not configured
+          description: NVIDIA API key is not configured or the service is unavailable
+        "502":
+          description: NVIDIA synthesis failed
+        "504":
+          description: NVIDIA synthesis timed out
 
 components:
   schemas:
@@ -837,6 +851,8 @@ components:
           type: ["string", "null"]
         currentChapter:
           type: integer
+        characterPosition:
+          type: ["integer", "null"]
         totalChapters:
           type: integer
         percentComplete:
@@ -850,6 +866,7 @@ components:
         - id
         - title
         - currentChapter
+        - characterPosition
         - totalChapters
         - percentComplete
         - isFavorite
@@ -887,11 +904,15 @@ components:
       properties:
         text:
           type: string
+          maxLength: 2000
+          description: Text to synthesize; Magpie accepts at most 2000 characters per request.
         voice:
           type: string
-        speed:
-          type: number
+          description: A supported Magpie pt-BR voice ID or a NoveLit Portuguese Edge voice ID.
         language:
           type: string
+          enum:
+            - pt-BR
+          default: pt-BR
       required:
         - text

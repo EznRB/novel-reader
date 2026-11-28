@@ -24,18 +24,30 @@ import {
   getGetChapterQueryKey,
   getGetBookQueryKey,
   getGetReadingProgressQueryKey,
+  getGetRecentActivityQueryKey,
   getGetChapterSummaryQueryKey,
   getListChaptersQueryKey,
   getListCharactersQueryKey,
 } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { AudioPlayer } from "@/components/audio-player";
+import { AudioPlayer, type AudioProvider } from "@/components/audio-player";
+import { DebugPanel, DebugButton } from "@/components/debug-panel";
+import { debugLog } from "@/lib/debug-log";
+import { findSentenceAtPosition, getSentenceOffsets } from "@/lib/reader-progress";
+import { useAuth } from "@clerk/react";
 
 /* ── Helpers ── */
 function splitSentences(text: string): string[] {
   if (!text) return [];
   const raw = text
+    // 1. Quebra em pontuação final + espaço + maiúscula (SEM travessão).
+    //    Travessão inline após pontuação ("controle? — A mente de Klein")
+    //    é recurso estilístico do narrador, NÃO início de diálogo.
     .split(/(?<=[.!?…"'»])\s+(?=[A-ZÁÉÍÓÚÀÂÊÔÃÕÇÜÑ"'«\d])/)
+    // 2. Quebra em newline antes de travessão (diálogo em nova linha).
+    //    Esse é o único padrão onde "—" sinaliza início de fala real.
+    .flatMap((s) => s.split(/\n+(?=—)/))
+    // 3. Quebra em parágrafo duplo
     .flatMap((s) => s.split(/\n{2,}/))
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
@@ -53,7 +65,7 @@ const NARRATOR_VOICE = "pt-BR-AntonioNeural";
 
 // Verbos de atribuição de fala (pt-BR + variantes)
 const ATTR_VERBS =
-  /\b(disse|falou|respondeu|perguntou|gritou|murmurou|sussurrou|exclamou|ordenou|declarou|acrescentou|continuou|interrompeu|afirmou|concordou|discordou|explicou|retrucou|resmungou|implorou|lamentou|admitiu|anunciou|alertou|avisou|gemeu|soluçou|berrou|rugiu|chamou|repetiu|insistiu|comentou|observou|notou|reclamou|chorou|hesitou|cutucou|bufou|suspirou|respondeu|rebateu|prosseguiu)\b/i;
+  /\b(disse|falou|respondeu|perguntou|gritou|murmurou|sussurrou|exclamou|ordenou|declarou|acrescentou|continuou|interrompeu|afirmou|concordou|discordou|explicou|retrucou|resmungou|implorou|lamentou|admitiu|anunciou|alertou|avisou|gemeu|soluçou|berrou|rugiu|chamou|repetiu|insistiu|comentou|observou|notou|reclamou|chorou|hesitou|cutucou|bufou|suspirou|rebateu|prosseguiu|assentiu|balbuciou|advertiu|prometeu|rosnou|entoou|proferiu|completou|acrescentou)\b/i;
 
 function escapeRe(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -82,6 +94,11 @@ function findSpeakerInText(text: string, names: string[]): string | null {
  *  2. Próxima frase: "— Texto.\n — Klein disse algo." → Klein fala
  *  3. Frase anterior: "Klein disse: — Texto." → Klein fala
  */
+function isDialogueLine(s: string) {
+  const t = s.trim();
+  return t.startsWith("—") || t.startsWith("–") || t.startsWith('"') || t.startsWith("\u201C");
+}
+
 function buildSentenceVoices(
   sentences: string[],
   charVoiceMap: Record<string, string>, // nome (case-insensitive key) → voiceName
@@ -89,36 +106,61 @@ function buildSentenceVoices(
   const names = Object.keys(charVoiceMap);
   if (names.length === 0) return sentences.map(() => NARRATOR_VOICE);
 
+  // Último speaker de diálogo identificado — carregado para frente quando
+  // um trecho de diálogo não tem atribuição explícita na janela de contexto.
+  let lastSpeaker: string | null = null;
+
   return sentences.map((s, i) => {
-    const trimmed = s.trim();
+    // ── NARRAÇÃO ──────────────────────────────────────────────────────────────
+    // Frases que não são diálogo ainda podem introduzir o próximo speaker:
+    // "Klein disse:" / "Dunn Smith finalmente falou:" → atualiza lastSpeaker
+    // para que a próxima linha de diálogo herde a voz correta via carry-forward.
+    if (!isDialogueLine(s)) {
+      if (ATTR_VERBS.test(s)) {
+        const speaker = findSpeakerInText(s, names);
+        if (speaker) lastSpeaker = speaker;
+      }
+      return NARRATOR_VOICE;
+    }
 
-    // Detecta se é uma frase de diálogo (começa com travessão ou aspas)
-    const isDialogue =
-      trimmed.startsWith("—") ||
-      trimmed.startsWith("–") ||
-      trimmed.startsWith('"') ||
-      trimmed.startsWith("\u201C"); // "
-
-    if (!isDialogue) return NARRATOR_VOICE;
+    // ── DIÁLOGO ───────────────────────────────────────────────────────────────
 
     // 1. Atribuição inline na mesma frase: "— Texto, disse Klein."
     if (ATTR_VERBS.test(s)) {
       const speaker = findSpeakerInText(s, names);
-      if (speaker) return charVoiceMap[speaker] ?? NARRATOR_VOICE;
+      if (speaker) {
+        lastSpeaker = speaker;
+        return charVoiceMap[speaker] ?? NARRATOR_VOICE;
+      }
     }
 
-    // 2. Atribuição na frase seguinte: "— Texto.\n — Klein disse."
-    const next = sentences[i + 1] ?? "";
-    if (next && ATTR_VERBS.test(next)) {
+    // 2. Atribuição na próxima frase de NARRAÇÃO (não diálogo):
+    //    "— Texto.\nKlein disse algo." — apenas 1 frase à frente, e apenas
+    //    se for narração, para não capturar erroneamente a fala seguinte.
+    const next = sentences[i + 1];
+    if (next && !isDialogueLine(next) && ATTR_VERBS.test(next)) {
       const speaker = findSpeakerInText(next, names);
-      if (speaker) return charVoiceMap[speaker] ?? NARRATOR_VOICE;
+      if (speaker) {
+        lastSpeaker = speaker;
+        return charVoiceMap[speaker] ?? NARRATOR_VOICE;
+      }
     }
 
-    // 3. Atribuição na frase anterior: "Klein disse: — Texto."
-    const prev = sentences[i - 1] ?? "";
-    if (prev && ATTR_VERBS.test(prev)) {
+    // 3. Atribuição na frase anterior de NARRAÇÃO (não diálogo):
+    //    "Klein disse: — Texto." — apenas 1 frase atrás e apenas narração.
+    const prev = sentences[i - 1];
+    if (prev && !isDialogueLine(prev) && ATTR_VERBS.test(prev)) {
       const speaker = findSpeakerInText(prev, names);
-      if (speaker) return charVoiceMap[speaker] ?? NARRATOR_VOICE;
+      if (speaker) {
+        lastSpeaker = speaker;
+        return charVoiceMap[speaker] ?? NARRATOR_VOICE;
+      }
+    }
+
+    // 4. Carry-forward: sem atribuição clara, mantém o último speaker.
+    //    Cobre sequências de falas sem tag ("— Algo? — Sim. — Talvez.")
+    if (lastSpeaker) {
+      return charVoiceMap[lastSpeaker] ?? NARRATOR_VOICE;
     }
 
     return NARRATOR_VOICE;
@@ -362,14 +404,16 @@ function ReaderSettings({
   lineHeight, onLineHeight,
   theme, onTheme,
   font, onFont,
+  ttsProvider, onTtsProvider,
 }: {
   fontSize: number;   onFontSize:   (n: number) => void;
   lineHeight: number; onLineHeight: (n: number) => void;
   theme: ReaderTheme; onTheme:      (t: ReaderTheme) => void;
   font: ReaderFont;   onFont:       (f: ReaderFont)  => void;
+  ttsProvider: AudioProvider; onTtsProvider: (provider: AudioProvider) => void;
 }) {
   return (
-    <div className="space-y-4 w-64 p-1">
+    <div className="space-y-4 w-72 p-1">
       <div>
         <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-2">Tamanho da fonte</p>
         <div className="flex items-center gap-3">
@@ -421,6 +465,34 @@ function ReaderSettings({
           ))}
         </div>
       </div>
+      <div>
+        <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-2">Voz de leitura</p>
+        <div className="flex gap-2">
+          {([
+            { id: "edge" as const, label: "Edge" },
+            { id: "nvidia" as const, label: "NVIDIA Magpie" },
+          ]).map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={ttsProvider === id}
+              onClick={() => onTtsProvider(id)}
+              className={`flex-1 py-1.5 rounded text-xs border transition-colors ${
+                ttsProvider === id
+                  ? "border-primary bg-primary/10 text-primary"
+                  : "border-border text-muted-foreground hover:text-foreground"
+              }`}
+              data-testid={`tts-provider-${id}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+          Magpie envia o texto à NVIDIA; no acesso de desenvolvimento, solicitações podem ser registradas e limitadas.
+          Use apenas textos que você pode compartilhar com serviços externos. Requer NVIDIA_API_KEY.
+        </p>
+      </div>
     </div>
   );
 }
@@ -431,6 +503,8 @@ export default function ReaderPage({ params }: { params: { id: string; num: stri
   const chapterNumber = parseInt(params.num, 10);
   const [, setLocation] = useLocation();
   const queryClient     = useQueryClient();
+  const { isLoaded: authLoaded, isSignedIn } = useAuth();
+  const authReady = authLoaded && Boolean(isSignedIn);
 
   // Configurações persistidas
   const [fontSize,   setFontSize  ] = useLocalStorage("reader-font-size",   18);
@@ -438,36 +512,45 @@ export default function ReaderPage({ params }: { params: { id: string; num: stri
   const [theme,      setTheme     ] = useLocalStorage<ReaderTheme>("reader-theme", "dark");
   const [font,       setFont      ] = useLocalStorage<ReaderFont>("reader-font",   "serif");
   const [autoplay,   setAutoplay  ] = useLocalStorage("reader-autoplay", false);
+  const [savedTtsProvider, setSavedTtsProvider] =
+    useLocalStorage<string>("reader-tts-provider", "edge");
+  const ttsProvider: AudioProvider = savedTtsProvider === "nvidia" ? "nvidia" : "edge";
 
   // Estado de UI
   const [showSummary,   setShowSummary  ] = useState(false);
   const [showToc,       setShowToc      ] = useState(false);
+  const [showDebug,     setShowDebug    ] = useState(false);
   const [showControls,  setShowControls ] = useState(true);
   const [cinematic,     setCinematic    ] = useState(false);
   const [isPlaying,     setIsPlaying    ] = useState(false);
 
   const [currentSentence, setCurrentSentence] = useState(0);
   const controlsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const initializedProgressKey = useRef<string | null>(null);
 
   // Dados
   const { data: book } = useGetBook(bookId, {
-    query: { enabled: !!bookId, queryKey: getGetBookQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getGetBookQueryKey(bookId) },
   });
   const { data: chapter, isLoading: chapterLoading } = useGetChapter(bookId, chapterNumber, {
-    query: { enabled: !!bookId && !!chapterNumber, queryKey: getGetChapterQueryKey(bookId, chapterNumber) },
+    query: { enabled: authReady && !!bookId && !!chapterNumber, queryKey: getGetChapterQueryKey(bookId, chapterNumber) },
   });
   const { data: progress } = useGetReadingProgress(bookId, {
-    query: { enabled: !!bookId, queryKey: getGetReadingProgressQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getGetReadingProgressQueryKey(bookId) },
   });
   const { data: allChapters } = useListChapters(bookId, {
-    query: { enabled: !!bookId && showToc, queryKey: getListChaptersQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId && showToc, queryKey: getListChaptersQueryKey(bookId) },
   });
   const { data: characters } = useListCharacters(bookId, {
-    query: { enabled: !!bookId, queryKey: getListCharactersQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getListCharactersQueryKey(bookId) },
   });
   const updateProgress = useUpdateReadingProgress();
 
   const sentences     = useMemo(() => chapter?.content ? splitSentences(chapter.content) : [], [chapter?.content]);
+  const sentenceOffsets = useMemo(
+    () => chapter?.content ? getSentenceOffsets(chapter.content, sentences) : [],
+    [chapter?.content, sentences],
+  );
   const totalChapters = book?.totalChapters ?? 0;
 
   /**
@@ -489,20 +572,66 @@ export default function ReaderPage({ params }: { params: { id: string; num: stri
     [sentences, charVoiceMap],
   );
 
-  void progress;
-
-  // Reset ao trocar de capítulo
-  useEffect(() => { setCurrentSentence(0); }, [chapterNumber]);
-
-  // Salva progresso ao visitar
+  // Log de diagnóstico — visível no painel de debug
   useEffect(() => {
-    if (!bookId || !chapterNumber) return;
-    updateProgress.mutate(
-      { id: bookId, data: { currentChapter: chapterNumber, characterPosition: 0 } },
-      { onSuccess: () => queryClient.invalidateQueries({ queryKey: getGetReadingProgressQueryKey(bookId) }) }
-    );
+    if (!sentenceVoices.length) return;
+    const charCount = sentenceVoices.filter((v) => v !== NARRATOR_VOICE).length;
+    const byVoice: Record<string, number> = {};
+    for (const v of sentenceVoices) byVoice[v] = (byVoice[v] ?? 0) + 1;
+    debugLog.info("Reader", `Vozes atribuídas — cap. ${chapterNumber}`, {
+      total: sentenceVoices.length,
+      narrator: sentenceVoices.length - charCount,
+      character: charCount,
+      byVoice,
+    });
+  }, [sentenceVoices, chapterNumber]);
+
+  // Restaura a posição salva quando o capítulo e o progresso estiverem carregados.
+  useEffect(() => {
+    if (!bookId || !chapterNumber || !chapter || !progress) return;
+    const progressKey = `${bookId}:${chapterNumber}`;
+    if (initializedProgressKey.current === progressKey) return;
+
+    initializedProgressKey.current = progressKey;
+    const isSavedChapter = progress.currentChapter === chapterNumber;
+    const restoredSentence = isSavedChapter
+      ? findSentenceAtPosition(sentenceOffsets, sentences, progress.characterPosition)
+      : 0;
+    setCurrentSentence(restoredSentence);
+
+    if (!isSavedChapter) {
+      updateProgress.mutate(
+        { id: bookId, data: { currentChapter: chapterNumber, characterPosition: 0 } },
+        {
+          onSuccess: () => {
+            void queryClient.invalidateQueries({ queryKey: getGetReadingProgressQueryKey(bookId) });
+            void queryClient.invalidateQueries({ queryKey: getGetRecentActivityQueryKey() });
+          },
+        },
+      );
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterNumber, bookId]);
+  }, [bookId, chapterNumber, chapter, progress, sentenceOffsets, sentences]);
+
+  // Persiste a frase ativa com debounce para não gravar a cada render.
+  useEffect(() => {
+    if (!bookId || !chapter || !sentences.length) return;
+    if (initializedProgressKey.current !== `${bookId}:${chapterNumber}`) return;
+
+    const timeout = setTimeout(() => {
+      updateProgress.mutate(
+        {
+          id: bookId,
+          data: {
+            currentChapter: chapterNumber,
+            characterPosition: sentenceOffsets[currentSentence] ?? 0,
+          },
+        },
+        { onSuccess: () => void queryClient.invalidateQueries({ queryKey: getGetRecentActivityQueryKey() }) },
+      );
+    }, 1500);
+    return () => clearTimeout(timeout);
+  }, [bookId, chapter, chapterNumber, currentSentence, queryClient, sentenceOffsets, sentences.length, updateProgress.mutate]);
 
   // Auto-ocultar controles após inatividade
   const showControlsTemp = useCallback(() => {
@@ -629,6 +758,7 @@ export default function ReaderPage({ params }: { params: { id: string; num: stri
                       lineHeight={lineHeight} onLineHeight={setLineHeight}
                       theme={theme}         onTheme={setTheme}
                       font={font}           onFont={setFont}
+                      ttsProvider={ttsProvider} onTtsProvider={setSavedTtsProvider}
                     />
                   </PopoverContent>
                 </Popover>
@@ -641,6 +771,7 @@ export default function ReaderPage({ params }: { params: { id: string; num: stri
                 >
                   <Sparkles className="w-4 h-4" />
                 </Button>
+                <DebugButton active={showDebug} onClick={() => setShowDebug((v) => !v)} />
                 <Button variant="ghost" size="icon" className="h-8 w-8" asChild>
                   <Link href={`/book/${bookId}/ask`}>
                     <MessageSquare className="w-4 h-4" />
@@ -731,29 +862,37 @@ export default function ReaderPage({ params }: { params: { id: string; num: stri
         )}
       </div>
 
-      {/* Player de áudio — simplificado, sem seleção de voz */}
+      {/* Player de áudio — sempre montado para não interromper o áudio quando os controles
+           se ocultam automaticamente. A visibilidade é controlada apenas por CSS/animação. */}
+      <motion.div
+        animate={{ opacity: showControls ? 1 : 0, y: showControls ? 0 : 20 }}
+        transition={{ duration: 0.18 }}
+        className="fixed bottom-0 left-0 right-0 z-30 border-t border-border/50 px-4 py-4"
+        style={{
+          background: "rgba(15,17,23,0.96)",
+          backdropFilter: "blur(12px)",
+          pointerEvents: showControls ? "auto" : "none",
+        }}
+      >
+        <div className="max-w-3xl mx-auto">
+          <AudioPlayer
+            key={ttsProvider}
+            sentences={sentences}
+            voices={sentenceVoices}
+            provider={ttsProvider}
+            currentIdx={currentSentence}
+            onSentenceChange={setCurrentSentence}
+            disabled={chapterLoading || !chapter}
+            immersive={cinematic}
+            onPlayingChange={setIsPlaying}
+            onChapterComplete={handleChapterComplete}
+          />
+        </div>
+      </motion.div>
+
+      {/* Painel de Depuração */}
       <AnimatePresence>
-        {showControls && (
-          <motion.div
-            initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 20 }}
-            transition={{ duration: 0.18 }}
-            className="fixed bottom-0 left-0 right-0 z-30 border-t border-border/50 px-4 py-4"
-            style={{ background: "rgba(15,17,23,0.96)", backdropFilter: "blur(12px)" }}
-          >
-            <div className="max-w-3xl mx-auto">
-              <AudioPlayer
-                sentences={sentences}
-                voices={sentenceVoices}
-                currentIdx={currentSentence}
-                onSentenceChange={setCurrentSentence}
-                disabled={chapterLoading || !chapter}
-                immersive={cinematic}
-                onPlayingChange={setIsPlaying}
-                onChapterComplete={handleChapterComplete}
-              />
-            </div>
-          </motion.div>
-        )}
+        {showDebug && <DebugPanel onClose={() => setShowDebug(false)} />}
       </AnimatePresence>
 
       {/* Painel de Resumo */}

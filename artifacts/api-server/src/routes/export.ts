@@ -4,6 +4,7 @@ import { db, booksTable, chaptersTable } from "@workspace/db";
 import PDFDocument from "pdfkit";
 import epub from "epub-gen-memory";
 import { logger } from "../lib/logger";
+import { ownedBookWhere } from "../middlewares/clerkAuthMiddleware";
 
 const router: IRouter = Router();
 
@@ -12,7 +13,7 @@ router.get("/books/:id/export/pdf", async (req, res): Promise<void> => {
   const id = parseInt(req.params.id, 10);
   if (isNaN(id)) { res.status(400).json({ error: "Invalid id" }); return; }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, id));
   if (!book) { res.status(404).json({ error: "Book not found" }); return; }
 
   const chapters = await db
@@ -65,7 +66,7 @@ router.get("/books/:id/export/epub", async (req, res): Promise<void> => {
   const id = parseInt(req.params.id, 10);
   if (isNaN(id)) { res.status(400).json({ error: "Invalid id" }); return; }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, id));
   if (!book) { res.status(404).json({ error: "Book not found" }); return; }
 
   const chapters = await db

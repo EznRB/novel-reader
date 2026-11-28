@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { eq, sql } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
 import { db, booksTable, chaptersTable, readingProgressTable, chapterSummariesTable, charactersTable } from "@workspace/db";
 import {
   CreateBookBody,
@@ -9,6 +9,7 @@ import {
   DeleteBookParams,
   GetBookStatsParams,
 } from "@workspace/api-zod";
+import { ownedBookWhere } from "../middlewares/clerkAuthMiddleware";
 
 const router: IRouter = Router();
 
@@ -53,8 +54,12 @@ function countWords(text: string): number {
 }
 
 // GET /books
-router.get("/books", async (_req, res): Promise<void> => {
-  const books = await db.select().from(booksTable).orderBy(booksTable.updatedAt);
+router.get("/books", async (req, res): Promise<void> => {
+  const books = await db
+    .select()
+    .from(booksTable)
+    .where(eq(booksTable.ownerId, req.dbUser!.id))
+    .orderBy(booksTable.updatedAt);
   res.json(books);
 });
 
@@ -70,35 +75,43 @@ router.post("/books", async (req, res): Promise<void> => {
   const chapters = parseChapters(content);
   const totalWords = chapters.reduce((sum, c) => sum + countWords(c.content), 0);
 
-  const [book] = await db
-    .insert(booksTable)
-    .values({
-      title,
-      author: author ?? null,
-      description: description ?? null,
-      totalChapters: chapters.length,
-      totalWords,
-      tags: tags ?? [],
-      isFavorite: false,
-    })
-    .returning();
+  const book = await db.transaction(async (tx) => {
+    const [createdBook] = await tx
+      .insert(booksTable)
+      .values({
+        title,
+        author: author ?? null,
+        description: description ?? null,
+        totalChapters: chapters.length,
+        totalWords,
+        tags: tags ?? [],
+        isFavorite: false,
+        ownerId: req.dbUser!.id,
+      })
+      .returning();
 
-  await db.insert(chaptersTable).values(
-    chapters.map((c) => ({
-      bookId: book.id,
+    if (!createdBook) throw new Error("Book insert returned no row");
+
+    const BATCH = 50;
+    const chapterRows = chapters.map((c) => ({
+      bookId: createdBook.id,
       chapterNumber: c.chapterNumber,
       title: c.title,
       content: c.content,
       wordCount: countWords(c.content),
-    }))
-  );
+    }));
+    for (let i = 0; i < chapterRows.length; i += BATCH) {
+      await tx.insert(chaptersTable).values(chapterRows.slice(i, i + BATCH));
+    }
 
-  // Initialize progress
-  await db.insert(readingProgressTable).values({
-    bookId: book.id,
-    currentChapter: 1,
-    characterPosition: 0,
-    lastReadAt: new Date(),
+    await tx.insert(readingProgressTable).values({
+      bookId: createdBook.id,
+      currentChapter: 1,
+      characterPosition: 0,
+      lastReadAt: new Date(),
+    });
+
+    return createdBook;
   });
 
   res.status(201).json(book);
@@ -111,7 +124,7 @@ router.get("/books/:id", async (req, res): Promise<void> => {
     res.status(400).json({ error: params.error.message });
     return;
   }
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, params.data.id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
   if (!book) {
     res.status(404).json({ error: "Book not found" });
     return;
@@ -142,7 +155,7 @@ router.patch("/books/:id", async (req, res): Promise<void> => {
   const [book] = await db
     .update(booksTable)
     .set(updateData)
-    .where(eq(booksTable.id, params.data.id))
+    .where(ownedBookWhere(req, params.data.id))
     .returning();
 
   if (!book) {
@@ -161,7 +174,7 @@ router.delete("/books/:id", async (req, res): Promise<void> => {
   }
   const [book] = await db
     .delete(booksTable)
-    .where(eq(booksTable.id, params.data.id))
+    .where(ownedBookWhere(req, params.data.id))
     .returning();
   if (!book) {
     res.status(404).json({ error: "Book not found" });
@@ -178,7 +191,7 @@ router.get("/books/:id/stats", async (req, res): Promise<void> => {
     return;
   }
 
-  const [book] = await db.select().from(booksTable).where(eq(booksTable.id, params.data.id));
+  const [book] = await db.select().from(booksTable).where(ownedBookWhere(req, params.data.id));
   if (!book) {
     res.status(404).json({ error: "Book not found" });
     return;
@@ -215,20 +228,25 @@ router.get("/books/:id/stats", async (req, res): Promise<void> => {
 });
 
 // GET /library/recent
-router.get("/library/recent", async (_req, res): Promise<void> => {
+router.get("/library/recent", async (req, res): Promise<void> => {
   const rows = await db
     .select({
       id: booksTable.id,
       title: booksTable.title,
       author: booksTable.author,
       currentChapter: readingProgressTable.currentChapter,
+      characterPosition: readingProgressTable.characterPosition,
       totalChapters: booksTable.totalChapters,
       lastReadAt: readingProgressTable.lastReadAt,
       isFavorite: booksTable.isFavorite,
     })
     .from(booksTable)
-    .leftJoin(readingProgressTable, eq(booksTable.id, readingProgressTable.bookId))
-    .orderBy(readingProgressTable.lastReadAt);
+    .leftJoin(
+      readingProgressTable,
+      eq(booksTable.id, readingProgressTable.bookId),
+    )
+    .where(eq(booksTable.ownerId, req.dbUser!.id))
+    .orderBy(desc(readingProgressTable.lastReadAt));
 
   const result = rows.map((r) => ({
     ...r,

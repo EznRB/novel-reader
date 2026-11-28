@@ -2,6 +2,7 @@ import { Router, type IRouter } from "express";
 import multer from "multer";
 import { eq } from "drizzle-orm";
 import { db, booksTable } from "@workspace/db";
+import { ownedBookWhere } from "../middlewares/clerkAuthMiddleware";
 
 const router: IRouter = Router();
 const upload = multer({
@@ -42,7 +43,7 @@ router.post(
     const [book] = await db
       .update(booksTable)
       .set({ coverImage: base64 })
-      .where(eq(booksTable.id, id))
+      .where(ownedBookWhere(req, id))
       .returning({ id: booksTable.id });
 
     if (!book) {
@@ -62,10 +63,16 @@ router.delete("/books/:id/cover", async (req, res): Promise<void> => {
     return;
   }
 
-  await db
+  const [book] = await db
     .update(booksTable)
     .set({ coverImage: null })
-    .where(eq(booksTable.id, id));
+    .where(ownedBookWhere(req, id))
+    .returning({ id: booksTable.id });
+
+  if (!book) {
+    res.status(404).json({ error: "Book not found" });
+    return;
+  }
 
   res.sendStatus(204);
 });

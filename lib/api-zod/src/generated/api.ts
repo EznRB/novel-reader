@@ -369,6 +369,7 @@ export const GetRecentActivityResponseItem = zod.object({
   title: zod.string(),
   author: zod.string().nullish(),
   currentChapter: zod.number(),
+  characterPosition: zod.number().nullable(),
   totalChapters: zod.number(),
   percentComplete: zod.number(),
   lastReadAt: zod.coerce.date().nullish(),
@@ -385,7 +386,7 @@ export const ListTtsVoicesResponseItem = zod.object({}).passthrough();
 export const ListTtsVoicesResponse = zod.array(ListTtsVoicesResponseItem);
 
 /**
- * @summary List available NVIDIA NIM TTS voices
+ * @summary List available NVIDIA Magpie TTS voices
  */
 export const ListNvidiaVoicesResponseItem = zod.object({
   id: zod.string(),
@@ -405,11 +406,26 @@ export const SynthesizeSpeechBody = zod.object({
 });
 
 /**
- * @summary Synthesize speech using NVIDIA NIM TTS (high quality)
+ * @summary Synthesize Brazilian Portuguese speech using NVIDIA Magpie
  */
+export const nvidiaSynthesizeSpeechBodyTextMax = 2000;
+
+export const nvidiaSynthesizeSpeechBodyLanguageDefault = `pt-BR`;
+
 export const NvidiaSynthesizeSpeechBody = zod.object({
-  text: zod.string(),
-  voice: zod.string().optional(),
-  speed: zod.number().optional(),
-  language: zod.string().optional(),
+  text: zod
+    .string()
+    .max(nvidiaSynthesizeSpeechBodyTextMax)
+    .describe(
+      "Text to synthesize; Magpie accepts at most 2000 characters per request.",
+    ),
+  voice: zod
+    .string()
+    .optional()
+    .describe(
+      "A supported Magpie pt-BR voice ID or a NoveLit Portuguese Edge voice ID.",
+    ),
+  language: zod
+    .enum(["pt-BR"])
+    .default(nvidiaSynthesizeSpeechBodyLanguageDefault),
 });

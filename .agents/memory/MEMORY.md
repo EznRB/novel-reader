@@ -2,3 +2,6 @@
 - [useLocalStorage setter type](uselocalstorage-setter.md) — The useLocalStorage hook returns (v: T) => void, NOT a React state setter; never pass functional updaters like (v) => !v; use the current value directly.
 - [TTS audio stopping fix](tts-audio-buffer-fix.md) — msedge-tts streaming causes premature audio end in browser; fix by collecting full buffer before sending (with Content-Length) + canplaythrough wait before play().
 - [Character voice tier system](character-voice-tiers.md) — 3-tier voice assignment: main (protagonist/antagonist)=unique voice from pool, secondary/extra=shared DEFAULT_MALE/DEFAULT_FEMALE. Narrator (pt-BR-AntonioNeural) is NEVER assigned to characters.
+- [AudioPlayer unmount on controls hide](audioplayer-unmount-bug.md) — Never render AudioPlayer inside {condition && ...}; controls-hide timer unmounts it silently. Use CSS opacity/pointerEvents instead.
+- [Voice assignment algorithm](voice-assignment-algorithm.md) — splitSentences must split on —; look-ahead/look-back only on narration lines; narration with ATTR_VERBS updates lastSpeaker for carry-forward.
+- [TTS voice catalog](tts-voice-catalog.md) — Hard-coded character voices must match the live msedge-tts catalog; plausible old names can fail synthesis.

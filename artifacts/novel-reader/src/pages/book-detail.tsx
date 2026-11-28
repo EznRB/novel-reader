@@ -43,6 +43,7 @@ import {
 } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@clerk/react";
 
 const fadeUp = { hidden: { opacity: 0, y: 16 }, show: { opacity: 1, y: 0 } };
 const stagger = { hidden: {}, show: { transition: { staggerChildren: 0.05 } } };
@@ -100,6 +101,8 @@ export default function BookDetailPage({ params }: { params: { id: string } }) {
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const { isLoaded: authLoaded, isSignedIn } = useAuth();
+  const authReady = authLoaded && Boolean(isSignedIn);
   const [extracting, setExtracting] = useState(false);
   const [extractingKnowledge, setExtractingKnowledge] = useState(false);
   const [assigningVoices, setAssigningVoices] = useState(false);
@@ -107,22 +110,22 @@ export default function BookDetailPage({ params }: { params: { id: string } }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const { data: book, isLoading: bookLoading } = useGetBook(bookId, {
-    query: { enabled: !!bookId, queryKey: getGetBookQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getGetBookQueryKey(bookId) },
   });
   const { data: stats } = useGetBookStats(bookId, {
-    query: { enabled: !!bookId, queryKey: getGetBookStatsQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getGetBookStatsQueryKey(bookId) },
   });
   const { data: chapters, isLoading: chaptersLoading } = useListChapters(bookId, {
-    query: { enabled: !!bookId, queryKey: getListChaptersQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getListChaptersQueryKey(bookId) },
   });
   const { data: progress } = useGetReadingProgress(bookId, {
-    query: { enabled: !!bookId, queryKey: getGetReadingProgressQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getGetReadingProgressQueryKey(bookId) },
   });
   const { data: characters } = useListCharacters(bookId, {
-    query: { enabled: !!bookId, queryKey: getListCharactersQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getListCharactersQueryKey(bookId) },
   });
   const { data: knowledge } = useListBookKnowledge(bookId, {
-    query: { enabled: !!bookId, queryKey: getListBookKnowledgeQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getListBookKnowledgeQueryKey(bookId) },
   });
 
   const extractCharacters = useExtractCharacters();

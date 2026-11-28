@@ -8,14 +8,14 @@ A personal novel reading web app with a dark navy UI, immersive TTS reader, AI s
 - **Import** — Paste text, upload `.txt`, or import `.epub` files; chapters auto-detected
 - **Immersive Reader** — Sentence-highlighted text, click-to-jump, auto-scroll, font/theme/size settings (persisted to localStorage)
 - **Table of Contents** — Quick chapter navigation panel (press `T` or click the list icon)
-- **TTS Audio Player** — Microsoft Edge neural TTS, sentence-by-sentence playback, voice/speed settings (persisted)
+- **TTS Audio Player** — Microsoft Edge neural TTS by default, with optional NVIDIA Magpie for Brazilian Portuguese; provider and reading settings persist
 - **Cinematic Mode** — Vignette overlay + sentence dimming while audio plays (`C` key)
 - **AI Summaries** — Per-chapter AI summaries (OpenAI, cached in DB)
 - **Characters** — AI extracts characters with name, role, description, first appearance
 - **AI Q&A** — Spoiler-safe chat (only answers based on chapters you've read)
 - **Export** — Download as PDF or EPUB
 - **Cover Upload** — Click the cover art to upload a custom image
-- **Profile** — Replit Auth sign-in, reading stats
+- **Profile** — Clerk sign-in and reading stats
 
 ### Keyboard Shortcuts (Reader)
 | Key | Action |
@@ -36,9 +36,9 @@ A personal novel reading web app with a dark navy UI, immersive TTS reader, AI s
 | Frontend | React + Vite + Tailwind CSS v4 + shadcn/ui |
 | Backend | Express 5 + Node.js |
 | Database | PostgreSQL + Drizzle ORM |
-| TTS | `msedge-tts` (Microsoft Edge free neural voices) |
+| TTS | Microsoft Edge neural voices by default; optional NVIDIA Magpie Multilingual (`pt-BR`) |
 | AI | OpenAI `gpt-4o-mini` via Replit AI Integrations |
-| Auth | Replit OIDC (openid-client) |
+| Auth | Clerk |
 | Export | pdfkit (PDF) + epub-gen-memory (EPUB) |
 | API layer | OpenAPI spec → Orval-generated React Query hooks |
 
@@ -46,24 +46,22 @@ A personal novel reading web app with a dark navy UI, immersive TTS reader, AI s
 
 ## Local Development (Replit)
 
-Everything runs on Replit out of the box. Open the project and the workflows start automatically.
+The app runs through the configured Replit workflows. Open the project and the workflows start automatically.
 
-### Required Environment Variables
+### Environment Variables
 
-Copy `.env.example` and fill in your values:
+For local or self-hosted development, copy `.env.example` and configure the required database, Clerk, and AI values. In Replit, add private values through Secrets rather than committing them.
 
-```bash
-DATABASE_URL=postgresql://...        # PostgreSQL connection string
-SESSION_SECRET=<random-hex-64>       # openssl rand -hex 32
-AI_INTEGRATIONS_OPENAI_BASE_URL=...  # OpenAI-compatible base URL
-AI_INTEGRATIONS_OPENAI_API_KEY=...   # OpenAI API key
-```
+NVIDIA is optional: Edge TTS works without an NVIDIA credential. To enable Magpie, add `NVIDIA_API_KEY` as a Replit Secret (or to your host's secret manager), then choose **NVIDIA Magpie** in the reader settings. See [TTS provider setup](docs/tts-providers.md) for limits and privacy notes.
 
 ### Useful Commands
 
 ```bash
 # Full typecheck across all packages
 pnpm run typecheck
+
+# API unit tests
+pnpm --filter @workspace/api-server test
 
 # Rebuild after schema changes
 pnpm --filter @workspace/db run push
@@ -138,7 +136,7 @@ lib/
 ## Architecture Notes
 
 - **Contract-first**: OpenAPI spec → `pnpm --filter @workspace/api-spec run codegen` → hooks + schemas
-- **TTS**: Backend streams MP3 via `msedge-tts`. Style param maps to prosody adjustments for emotional reading
+- **TTS**: Edge returns MP3 and applies reading styles. Optional NVIDIA Magpie returns WAV, supports three documented `pt-BR` voices, and receives text only after the reader opts in. See `docs/tts-providers.md`.
 - **AI is lazy**: Summaries generated on-demand and cached in DB. Characters extracted on user request
 - **Cover images**: Stored as base64 data URIs in PostgreSQL (no object storage needed for personal use)
-- **Auth**: Single-user personal app — Replit OIDC. No multi-tenant logic
+- **Auth**: Clerk authentication with per-user book and reading-progress ownership

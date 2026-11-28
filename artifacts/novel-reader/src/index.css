@@ -1,5 +1,7 @@
+@layer theme, base, clerk, components, utilities;
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,300;0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,300;1,8..60,400;1,8..60,500&family=JetBrains+Mono:wght@400;500&display=swap');
 @import "tailwindcss";
+@import "@clerk/themes/shadcn.css";
 @import "tw-animate-css";
 @plugin "@tailwindcss/typography";
 
@@ -107,6 +109,18 @@
   * { @apply border-border; }
   html { color-scheme: dark; }
   body { @apply font-sans antialiased bg-background text-foreground; }
+}
+
+/* Clerk pseudo-states live outside the Tailwind layer so they remain stable in
+   both development and production builds. */
+.cl-formFieldInput::placeholder {
+  color: hsl(215 10% 55%);
+  opacity: 1;
+}
+
+.cl-formFieldInput:focus {
+  border-color: hsl(25 95% 55%);
+  box-shadow: 0 0 0 3px hsl(25 95% 55% / 0.18);
 }
 
 /* ── Reader prose ── */

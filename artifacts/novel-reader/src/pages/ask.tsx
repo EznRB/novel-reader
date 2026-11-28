@@ -6,6 +6,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useGetBook, useGetReadingProgress, useAskAboutBook } from "@workspace/api-client-react";
 import { getGetBookQueryKey, getGetReadingProgressQueryKey } from "@workspace/api-client-react";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAuth } from "@clerk/react";
 
 interface QA { question: string; answer: string; upToChapter?: number | null }
 
@@ -22,12 +23,14 @@ export default function AskPage({ params }: { params: { id: string } }) {
   const [history, setHistory] = useState<QA[]>([]);
   const [pendingQ, setPendingQ] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const { isLoaded: authLoaded, isSignedIn } = useAuth();
+  const authReady = authLoaded && Boolean(isSignedIn);
 
   const { data: book, isLoading } = useGetBook(bookId, {
-    query: { enabled: !!bookId, queryKey: getGetBookQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getGetBookQueryKey(bookId) },
   });
   const { data: progress } = useGetReadingProgress(bookId, {
-    query: { enabled: !!bookId, queryKey: getGetReadingProgressQueryKey(bookId) },
+    query: { enabled: authReady && !!bookId, queryKey: getGetReadingProgressQueryKey(bookId) },
   });
 
   const ask = useAskAboutBook();

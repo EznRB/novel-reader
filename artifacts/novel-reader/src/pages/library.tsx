@@ -30,6 +30,7 @@ import {
   getGetRecentActivityQueryKey,
 } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useAuth } from "@clerk/react";
 
 const TABS = ["Todos", "Favoritos", "Lendo"] as const;
 type Tab = (typeof TABS)[number];
@@ -184,8 +185,15 @@ export default function LibraryPage() {
   const [tab, setTab] = useState<Tab>("Todos");
   const [sort, setSort] = useState<SortKey>("recent");
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; title: string } | null>(null);
-  const { data: books, isLoading } = useListBooks();
-  const { data: recent } = useGetRecentActivity();
+  const { isLoaded: authLoaded, isSignedIn } = useAuth();
+  const authReady = authLoaded && Boolean(isSignedIn);
+  const { data: books, isLoading: booksLoading } = useListBooks({
+    query: { queryKey: getListBooksQueryKey(), enabled: authReady },
+  });
+  const { data: recent } = useGetRecentActivity({
+    query: { queryKey: getGetRecentActivityQueryKey(), enabled: authReady },
+  });
+  const isLoading = !authLoaded || (authReady && booksLoading);
   const updateBook = useUpdateBook();
   const queryClient = useQueryClient();
 
@@ -221,7 +229,12 @@ export default function LibraryPage() {
   };
 
   const progressMap = new Map(
-    (recent ?? []).map((r) => [r.id, { currentChapter: r.currentChapter, percentComplete: r.percentComplete }])
+    (recent ?? []).map((r) => [r.id, {
+      currentChapter: r.currentChapter,
+      characterPosition: r.characterPosition,
+      percentComplete: r.percentComplete,
+      lastReadAt: r.lastReadAt,
+    }])
   );
 
   const filtered = (books ?? []).filter((b) => {
@@ -234,7 +247,9 @@ export default function LibraryPage() {
     const matchesTab =
       tab === "Todos" ||
       (tab === "Favoritos" && b.isFavorite) ||
-      (tab === "Lendo" && (progressMap.get(b.id)?.currentChapter ?? 1) > 1);
+      (tab === "Lendo" &&
+        ((progressMap.get(b.id)?.currentChapter ?? 1) > 1 ||
+          (progressMap.get(b.id)?.characterPosition ?? 0) > 0));
     return matchesSearch && matchesTab;
   });
 
@@ -250,10 +265,14 @@ export default function LibraryPage() {
       const pb = progressMap.get(b.id)?.percentComplete ?? 0;
       return pb - pa;
     }
-    return 0;
+    const aReadAt = Date.parse(progressMap.get(a.id)?.lastReadAt ?? "") || 0;
+    const bReadAt = Date.parse(progressMap.get(b.id)?.lastReadAt ?? "") || 0;
+    return bReadAt - aReadAt || a.title.localeCompare(b.title, "pt-BR");
   });
 
-  const recentActive = (recent ?? []).filter((r) => r.currentChapter > 1 || r.lastReadAt).slice(0, 5);
+  const recentActive = (recent ?? [])
+    .filter((r) => r.currentChapter > 1 || (r.characterPosition ?? 0) > 0)
+    .slice(0, 5);
 
   return (
     <div className="min-h-screen bg-background">

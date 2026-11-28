@@ -1,6 +1,5 @@
 import { Router, type IRouter } from "express";
 import healthRouter from "./health";
-import authRouter from "./auth";
 import booksRouter from "./books";
 import chaptersRouter from "./chapters";
 import progressRouter from "./progress";
@@ -11,11 +10,12 @@ import exportRouter from "./export";
 import epubImportRouter from "./epub-import";
 import coverRouter from "./cover";
 import knowledgeRouter from "./knowledge";
+import { requireAuth } from "../middlewares/clerkAuthMiddleware";
 
 const router: IRouter = Router();
 
 router.use(healthRouter);
-router.use(authRouter);
+router.use(requireAuth);
 router.use(booksRouter);
 router.use(chaptersRouter);
 router.use(progressRouter);
